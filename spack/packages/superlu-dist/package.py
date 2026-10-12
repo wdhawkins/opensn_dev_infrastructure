@@ -10,13 +10,21 @@ from spack.package import *
 
 
 class SuperluDist(BuiltinSuperluDist):
-    """Make the optional Fortran interface a variant; the builtin recipe always builds it."""
+    """Make the optional Fortran interface a variant; the builtin recipe always builds it.
+
+    With CUDA, also give nvcc the MPI headers, as the builtin recipe does for ROCm.
+    """
 
     variant("fortran", default=False, description="Build the Fortran interface")
     depends_on("fortran", type="build", when="+fortran")
 
     def cmake_args(self):
-        return super().cmake_args() + [self.define_from_variant("XSDK_ENABLE_Fortran", "fortran")]
+        args = super().cmake_args() + [self.define_from_variant("XSDK_ENABLE_Fortran", "fortran")]
+        if self.spec.satisfies("+cuda"):
+            # nvcc's host compiler is the plain C++ compiler, not mpicxx, and FindMPI reports no
+            # include directories for an MPI compiler wrapper, so the CUDA sources miss mpi.h.
+            args.append(self.define("CMAKE_CUDA_FLAGS", f"-I{self.spec['mpi'].prefix.include}"))
+        return args
 
 
 def _is_unconditional_fortran(directive):

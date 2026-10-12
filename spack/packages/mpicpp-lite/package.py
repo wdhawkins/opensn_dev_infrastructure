@@ -9,9 +9,10 @@ class MpicppLite(CMakePackage):
 
     homepage = "https://github.com/andrsd/mpicpp-lite"
     git = "https://github.com/andrsd/mpicpp-lite.git"
-    url = "https://github.com/andrsd/mpicpp-lite/archive/refs/tags/v2.7.1.tar.gz"
+    url = "https://github.com/andrsd/mpicpp-lite/archive/refs/tags/v3.1.0.tar.gz"
 
-    version("2.7.1", tag="v2.7.1")
+    version("3.1.0", sha256="d11e4b1b4fbb8d703a6cb5587b599e3d2a1633c7a488b906e9eb6ca9f1761253")
+    version("2.7.1", sha256="d2833fb61486215c0fbb2bff76354bfeadc516d59daef88f4dcaba151c06256d")
 
     depends_on("c", type="build")
     depends_on("cxx", type="build")

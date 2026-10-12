@@ -65,12 +65,20 @@ views and modules hide that store from users:
 /opt/local/python/python-P.Y.Z/            shared Python/CMake/GNU Make view
 /opt/local/python/common-P.Y.Z/            shared pip environment
 /opt/local/tools/TOOL/X.Y.Z/view/          shared Doxygen or Pandoc view
+/opt/local/gpu/cuda/X.Y.Z/view/            optional CUDA toolkit view
+/opt/local/gpu/rocm/X.Y.Z/view/            optional ROCm/HIP toolkit view
+/opt/local/gpu/hip-nvidia/X.Y.Z/view/      optional HIP for NVIDIA (CUDA backend)
 /opt/local/compilers/FAMILY/X.Y.Z/view/    compiler view
 /opt/local/opensn/FAMILY/FAMILY-X.Y.Z/
     mpich-M.Y.Z/view/                      MPI and OpenSn dependencies
     mpich-M.Y.Z/venv/                      stack-specific mpi4py environment
-/opt/local/modules/FAMILY/X.Y.Z            public modulefile
-/opt/local/modules/TOOL/X.Y.Z              public tool modulefile
+    cuda-C.Y.Z-mpich-M.Y.Z/view/           optional CUDA stack (GCC only)
+/opt/local/modulefiles/opensn/FAMILY/X.Y.Z public stack modulefile (gcc, clang, oneapi)
+/opt/local/modulefiles/opensn/gcc-cuda/X.Y.Z  public CUDA stack modulefile
+/opt/local/modulefiles/TOOL/X.Y.Z          public tool modulefile (doxygen, pandoc)
+/opt/local/modulefiles/cuda/X.Y.Z          public CUDA modulefile
+/opt/local/modulefiles/rocm/X.Y.Z          public ROCm modulefile
+/opt/local/modulefiles/hip-nvidia/X.Y.Z    public HIP-on-NVIDIA modulefile
 ```
 
 Each compiler and its dependency stack are separate Spack spec groups in one
@@ -87,36 +95,77 @@ bootstrap compiler, while a Clang dependency stack cannot reuse libraries from
 a GCC or different-Clang stack. The stacks contain no Fortran: GCC is built
 with only C and C++, LLVM is built without Flang, and the modules set no `FC`,
 `F77`, or `MPIFC`. The oneAPI compiler package always installs ifx, but no stack
-package uses it. The oneAPI module uses Intel's installed ``compiler/latest/bin`` entry
+package uses it; the script checks this after concretizing each stack (see
+Compiler selection). The oneAPI module uses Intel's installed ``compiler/latest/bin`` entry
 point, while GCC and LLVM expose their drivers directly in the view's ``bin``
-directory. Clang and oneAPI environments contain an additional bootstrap group for
-their selected GCC toolchain. The already installed GCC view is registered in
-those manifests as an external compiler with explicit C and C++ paths. This gives Spack an eligible compiler for building LLVM or the oneAPI
-compiler while keeping unrestricted cross-stack reuse disabled; compiler
-mixing remains disabled. MPICH, PETSc, Hypre, SuperLU_DIST, and Scotch are built
+directory. A compiler view links only the compiler package (`link: roots`), not
+its dependencies, so the compiler's own libraries never shadow the stack's on
+`LD_LIBRARY_PATH`. Intel's binaries, including `sycl-ls` and programs built with `icx`
+or `icpx`, have no RPATH to the compiler runtime, so the oneAPI module also sets
+what Intel's `compiler/latest/env/vars.sh` sets for it: `CMPLR_ROOT`, the
+runtime directories on `LD_LIBRARY_PATH` and `LIBRARY_PATH`, and
+`OCL_ICD_FILENAMES` for the SYCL CPU device. Clang and oneAPI environments contain an additional bootstrap group for
+their selected GCC toolchain, which reuses the GCC that its GCC stack installed
+in the store; compiler mixing remains disabled, except that the compiler group
+may reuse that GCC's `binutils`. The system compiler built it, and Spack's LLVM
+links it when GCC is `+binutils` (the default). MPICH, PETSc, Hypre, SuperLU_DIST, and Scotch are built
 `~fortran`. The `opensn_toolchains`
 repository subclasses two builtin recipes so they follow the pinned
 `packages_ref`: `petsc` defines `superlu-dist` without the builtin `+fortran`
 condition, and `superlu-dist` adds a `fortran` variant (default off) that sets
-`XSDK_ENABLE_Fortran` instead of always building the Fortran interface. Both
+`XSDK_ENABLE_Fortran` instead of always building the Fortran interface. With
+CUDA, the `superlu-dist` overlay also passes MPI's include directory to nvcc,
+whose host compiler is not the MPI wrapper. Both
 overlays also make the builtin recipes' unconditional Fortran build dependency
-conditional on `+fortran`. Spack
+conditional on `+fortran`. Caliper's `adiak` and `papi` dependencies need no
+Fortran to build their libraries, so their overlays drop the generated,
+unconditional Fortran build dependency of the builtin recipes; PAPI is also
+configured `--disable-fortran`, without its Fortran bindings. Spack
 installs no Python application
 packages. Pip installs the packages in `python-requirements.txt` once in the
 shared environment. It also installs `documentation-requirements.txt` by
 default for Sphinx documentation and notebook tutorials. Each stack has a small
 virtual environment where pip builds `mpi4py` from source with that stack's
-`mpicc`; a `.pth` file makes the shared packages available there. CUDA and ROCm
-are excluded. Clang optionally includes X86 and NVPTX. Each stack manifest
+`mpicc`; a `.pth` file makes the shared packages available there, and the stack
+module adds the shared environment's Jupyter data, such as nbconvert's
+templates, to `JUPYTER_PATH`. It also sets `SPHINXBUILD` to run Sphinx with the stack's
+Python, since the shared `sphinx-build` cannot import the stack's `mpi4py`. Every pip
+install is constrained to the exact versions in `constraints.txt` (see Updating
+the Python packages). CUDA and ROCm
+are excluded, except in a CUDA stack (below). Clang optionally includes X86 and NVPTX. Each stack manifest
 requires PETSc, Hypre, and SuperLU_DIST to use oneMKL or OpenBLAS for BLAS and
 LAPACK, and requires oneMKL on x86_64 targets (sequential, LP64, no Fortran
 interface layer). oneMKL exists only for x86_64 Linux, so other architectures
-use `openblas~fortran`, which builds an f2c-converted LAPACK.
+use `openblas~fortran`, which builds an f2c-converted LAPACK. After installing
+each stack, including a CUDA stack, the script checks the result with `ldd` on
+the stack's `libpetsc.so`. On x86_64, PETSc must load `libmkl_intel_lp64`,
+`libmkl_sequential`, and `libmkl_core` from that environment's
+`intel-oneapi-mkl` installation and must not load OpenBLAS; elsewhere it must
+load OpenBLAS.
 
-GCC build environments override inherited GCC externals with an empty list.
-This prevents a compiler discovered from a previously generated module or view
-from replacing the internally built GCC root during forced reconcretization.
-Clang and oneAPI environments retain their explicit GCC external entry.
+### Compiler selection
+
+Spack offers every compiler installed in its store, including ROCm's
+`llvm-amdgpu` and every stack's compiler, to every environment, whatever its
+reuse settings. Reuse filtering therefore does not decide which compiler builds
+a package, so each manifest requires its C and C++ compilers:
+
+- GCC stacks, the CUDA stack, and the shared Python, tool, CUDA, and
+  HIP-on-NVIDIA environments: GCC;
+- Clang stacks: GCC or LLVM;
+- oneAPI stacks: GCC or the oneAPI compilers;
+- ROCm: GCC or `llvm-amdgpu`.
+
+After concretizing each environment, the script runs `check_compilers.py` on its
+lock file. It stops if any package uses another C, C++, or Fortran compiler, or
+if any package in a stack uses a Fortran compiler at all. Before the first
+environment, the script registers the compilers in `/usr/bin` (`spack compiler
+find --scope user /usr/bin`), so Spack never detects compilers itself: a
+compiler on the caller's `PATH`, such as one from a loaded OpenSn module, is
+never a candidate, and Spack does not rewrite the generated manifests. On a
+fresh root, the system GCC builds the shared Python, the tools, the GPU
+toolkits, and the first GCC; a later GCC may be built with one that an earlier
+stack installed.
 
 Python, CMake, and GNU Make are installed once in the common Spack view and
 registered as non-buildable externals in every compiler environment. They are
@@ -127,6 +176,120 @@ linked into OpenSn remain compiler-specific.
 Doxygen and Pandoc are installed once in independent Spack environments. Their
 modulefiles do not select a compiler or MPI stack, so the tools can be loaded
 with any OpenSn development stack and upgraded independently.
+
+The shared Python, tool, and GPU toolkit environments name no compiler, so on a
+fresh root Spack builds them with the system GCC. Unlike the stacks, they reuse
+any installed package. Without reuse, a later run would rebuild them with the
+newest GCC that the installer itself had built, and ROCm's `hipify-clang` then
+fails to link against the `llvm-amdgpu` built earlier. With reuse, a rerun keeps
+the installed packages, and a changed version rebuilds only what it affects.
+
+## GPU toolkits
+
+The optional `gpu` object installs the CUDA toolkit, the ROCm HIP toolkit, and
+HIP for NVIDIA GPUs, each in its own Spack environment like Doxygen and Pandoc.
+They belong to no compiler stack:
+
+```json
+"gpu": {"cuda": "latest", "rocm": "latest", "hip_nvidia": "latest"}
+```
+
+Each value is an exact release or `latest`, which `install.py` resolves to the
+newest release in the recipes at `spack.packages_ref` when it generates the
+script (CUDA 13.4.1 and ROCm/HIP 10.0.0 at the default commit). Omit a key, or
+the whole object, to skip that toolkit. `hip_nvidia` requires `cuda`. Spack installs NVIDIA's CUDA binary
+installer, so CUDA needs no compiler and is installed on x86_64 and aarch64.
+ROCm is built from source, which takes several hours because it includes AMD's
+LLVM; like the Doxygen and Pandoc environments, its environment names no
+compiler, so Spack chooses one of the available GCCs. It is installed only on
+x86_64. HIP for NVIDIA is Spack's `hip~rocm+cuda`: HIP's headers and `hipcc` on
+top of CUDA, built against the installed CUDA toolkit and without AMD's LLVM. It
+is installed on x86_64 and aarch64. The script skips a toolkit on other
+architectures. Old releases are not pruned.
+
+The CUDA module sets `CUDA_HOME`, `CUDA_PATH`, and `CUDAToolkit_ROOT`. The ROCm
+module sets `ROCM_PATH`, `HIP_PATH`, `HIP_PLATFORM=amd`, and `HIPCXX` (AMD's
+`clang++`). The HIP-on-NVIDIA module sets `HIP_PATH`, `HIP_PLATFORM=nvidia`,
+and `HIP_COMPILER=nvcc`, and unsets `HIPFLAGS` (below). All three add the
+toolkit to `PATH`, `CMAKE_PREFIX_PATH`, and `LD_LIBRARY_PATH`. Load one together
+with a stack module:
+
+```sh
+module load opensn/gcc/16.2.0 cuda/13.4.1
+cmake -S . -B build-cuda -DOPENSN_WITH_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH" -DOPENSN_WITH_PYTHON_MODULE=ON
+```
+
+OpenSn passes the stack's C++ compiler to `nvcc` as its host compiler, and
+each CUDA release supports only host compilers up to a certain version. Spack's
+records show CUDA 13.4 supports GCC up to 16 and Clang up to 22, so `nvcc`
+rejects the Clang 23 stack. Use a supported stack with CUDA, or add
+`-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler` at your own risk.
+
+HIP code is compiled by AMD's `clang++`, which would otherwise use the system
+GCC's C++ headers and `libstdc++`, while the rest of OpenSn uses the stack's.
+Each stack module therefore sets `HIPFLAGS=--gcc-toolchain=GCC_VIEW`, naming the
+same GCC whose `libstdc++` the module preloads: the stack's own GCC, or the
+`gcc_toolchain` of a Clang or oneAPI stack. CMake reads `HIPFLAGS` only when it
+first configures a build directory, so load the modules before configuring, and
+reconfigure an existing HIP build directory from scratch. On NVIDIA, `nvcc`
+compiles HIP code and rejects `--gcc-toolchain`, so a stack module does not set
+`HIPFLAGS` when `HIP_PLATFORM` is `nvidia`, and the HIP-on-NVIDIA module unsets
+it. Load `hip-nvidia` before or after the stack module.
+
+## CUDA stack
+
+A GCC entry with `cuda_arch` adds a second stack for that GCC in which every
+OpenSn dependency with CUDA support is built with it: MPICH (GPU-aware MPI),
+Caliper (CUPTI and NVTX services), PETSc, Hypre, and SuperLU_DIST. Hypre's CUDA
+build also brings in Umpire. The other dependencies have no CUDA support.
+
+Only this stack has GPU-aware MPI; the CPU stacks build MPICH with
+`--without-cuda`. Spack configures the CUDA stack's MPICH with
+`--with-cuda=PREFIX`, and after installing it the script checks that
+`MPI_Get_library_version` reports that option, which is what OpenSn's CMake
+check reads. Build OpenSn with `-DOPENSN_USE_GPU_AWARE_MPI=ON` to pass device
+buffers to MPI. MPICH enables its GPU support at run time by default
+(`MPIR_CVAR_ENABLE_GPU=1`). MPICH's `libfabric` is built `+cuda_dlopen`: it
+loads `libcudart.so`, the driver's `libcuda.so.1`, and NVML's
+`libnvidia-ml.so.1` when it runs instead of linking them. Linking requires the
+unversioned `libnvidia-ml.so`, which many NVIDIA driver installations do not
+provide.
+
+```json
+"gpu": {"cuda": "latest"},
+"compilers": [
+  {"family": "gcc", "version": "latest-3"},
+  {"family": "gcc", "version": "latest", "cuda_arch": "89",
+   "dependencies": {"hypre": "3.2.0"}}
+]
+```
+
+- `cuda_arch` is the Spack CUDA architecture list, such as `"89"` or
+  `"80,90a"`. The module sets `CUDAARCHS` to it, so CMake builds OpenSn for the
+  same architectures unless `CMAKE_CUDA_ARCHITECTURES` is given.
+- The stack uses `gpu.cuda`, registered as an external, so PETSc, the `cuda`
+  module, and HIP on NVIDIA share one toolkit. CUDA is installed only on x86_64
+  and aarch64, and the script skips the CUDA stack on other architectures.
+- The GCC must also be a plain GCC stack, whose compiler and compiler view the
+  CUDA stack reuses. `latest` selects the newest configured GCC. The CUDA
+  release must support it as a host compiler (CUDA 13.4 supports GCC up to 16);
+  Spack's CUDA conflicts reject an unsupported pair when concretizing.
+- `dependencies` in any compiler entry overrides versions for that stack only.
+  Hypre 3.1.0 and earlier conflict with CUDA 13.2 and later, so the example
+  builds this stack with Hypre 3.2.0 while the CPU stacks keep the project
+  default.
+
+The stack lives in `opensn/gcc/gcc-X.Y.Z/cuda-C.Y.Z-mpich-M.Y.Z` with its own
+`mpi4py` environment, and its module is `opensn/gcc-cuda/X.Y.Z`. The module also
+sets `CUDA_HOME`, `CUDA_PATH`, and `CUDAToolkit_ROOT`, so it does not need the
+`cuda` module:
+
+```sh
+module use /opt/local/modulefiles
+module load opensn/gcc-cuda/16.2.0
+cmake -S . -B build-cuda -DOPENSN_WITH_CUDA=ON -DOPENSN_WITH_PYTHON_MODULE=ON
+```
 
 The public module preloads the selected GCC toolchain's ``libstdc++``. Binary
 Python packages in the shared environment can contain an RPATH to the older
@@ -160,8 +323,8 @@ notebook tutorials.
 Users need only Environment Modules or Lmod:
 
 ```sh
-module use /opt/local/modules
-module load gcc/16.2.0
+module use /opt/local/modulefiles
+module load opensn/gcc/16.2.0
 module load doxygen/1.17.0 pandoc/3.7.0.2
 cmake -S . -B build-gcc -DOPENSN_WITH_PYTHON_MODULE=ON \
   -DPython3_EXECUTABLE="$Python3_EXECUTABLE"
@@ -170,7 +333,15 @@ build-gcc/test/opensn-unit
 test/run_tests -d test/python --exe "$PWD/build-gcc/python/opensn" -j4 -v1 -w3
 ```
 
-Use a separate OpenSn build directory for every module. The module selects the
+Every stack module sets `CLANG_FORMAT` to the clang-format 19.1.7 that pip
+installs in the shared environment, the version OpenSn's style requires. Use
+`"$CLANG_FORMAT"` rather than `clang-format`: in a Clang module, the compiler's
+own, newer `clang-format` comes first on `PATH`.
+
+Stack modules are `opensn/gcc/X.Y.Z`, `opensn/clang/X.Y.Z`,
+`opensn/oneapi/X.Y.Z`, and `opensn/gcc-cuda/X.Y.Z`. They conflict with one
+another, so unload one stack before loading another. Use a separate OpenSn
+build directory for every module. The module selects the
 stack virtual environment and its matching `mpi4py`; users never run Spack or
 activate a Python or Spack environment.
 
@@ -191,7 +362,8 @@ spack=/opt/local/.spack/spack/bin/spack
 ```
 
 The environments are under `/opt/local/.spack/environments`:
-`FAMILY-X.Y.Z-mpich-M.Y.Z` for each stack, `python-P.Y.Z` for the shared
+`FAMILY-X.Y.Z-mpich-M.Y.Z` for each stack (`gcc-X.Y.Z-cuda-C.Y.Z-mpich-M.Y.Z`
+for a CUDA stack), `python-P.Y.Z` for the shared
 Python environment, and `doxygen-X.Y.Z` and `pandoc-X.Y.Z` for the tools.
 
 ```sh
@@ -257,19 +429,19 @@ the same path. Run the commands below with the private Spack described above.
    recipe's `url`, downloads the tarball, and prints a checksummed directive:
 
    ```sh
-   "$spack" checksum mpicpp-lite 2.8.0
+   "$spack" checksum mpicpp-lite 3.2.0
    ```
 
    Add the printed line to `spack/packages/mpicpp-lite/package.py` above the
    existing versions:
 
    ```python
-   version("2.8.0", sha256="...")
-   version("2.7.1", tag="v2.7.1")
+   version("3.2.0", sha256="...")
+   version("3.1.0", sha256="d11e4b1b...")
    ```
 
    Keep the older versions, so that existing environments still concretize.
-   Change dependencies or build options with a `when="@2.8.0:"` condition if the
+   Change dependencies or build options with a `when="@3.2.0:"` condition if the
    new release needs them.
 2. Confirm that Spack sees it:
 
@@ -278,7 +450,7 @@ the same path. Run the commands below with the private Spack described above.
    "$spack" info mpicpp-lite
    ```
 
-3. Set `"mpicpp-lite": "2.8.0"` in your configuration, regenerate the script,
+3. Set `"mpicpp-lite": "3.2.0"` in your configuration, regenerate the script,
    and run it. The new version has a new hash, so Spack builds it and
    everything that depends on it; `mpicpp-lite` is a stack root that nothing
    else depends on, so only it is rebuilt.
@@ -329,11 +501,39 @@ Each Clang or oneAPI entry in `compilers` names a `gcc_toolchain`. The value
 `latest` selects the newest GCC in the same configuration after `latest-3` is
 expanded; an explicit version must match a configured GCC stack, and
 `install.py` rejects any other value. That GCC builds LLVM or installs the
-oneAPI compilers, is registered in the stack manifest as an external compiler
-from `root/compilers/gcc/X.Y.Z/view`, and supplies the `libstdc++` that the
-module preloads. Clang and oneAPI environment names do not include the GCC
+oneAPI compilers, is reused from the store by the stack manifest's bootstrap
+group, and its view `root/compilers/gcc/X.Y.Z/view` supplies the `libstdc++`
+that the module preloads. Clang and oneAPI environment names do not include the GCC
 version, so when `latest` moves to a newer GCC, the next run rebuilds those
 stacks in place against it.
+
+### Updating the Python packages
+
+`python-requirements.txt` and `documentation-requirements.txt` name the Python
+packages. `constraints.txt` pins the exact version of each of them and of every
+package they bring in, as well as pip, setuptools, wheel, and `mpi4py`, so every
+machine and every run installs the same versions. To update them, resolve the
+requirements in a scratch environment that uses the shared Python and one
+stack's MPI, review the differences, and replace the lock (for
+`root=/opt/local`):
+
+```sh
+python=/opt/local/python/python-3.13.13/bin/python3
+mpicc=/opt/local/opensn/gcc/gcc-16.2.0/mpich-5.0.2/view/bin/mpicc
+"$python" -m venv /tmp/opensn-pip-lock
+/tmp/opensn-pip-lock/bin/python -m pip install --upgrade pip setuptools wheel
+/tmp/opensn-pip-lock/bin/python -m pip install \
+  -r python-requirements.txt -r documentation-requirements.txt
+MPI4PY_BUILD_MPICC="$mpicc" /tmp/opensn-pip-lock/bin/python -m pip install \
+  --no-cache-dir --no-binary=mpi4py mpi4py
+{ grep '^#' constraints.txt
+  /tmp/opensn-pip-lock/bin/python -m pip freeze --all | sort -f; } > constraints.new
+diff constraints.txt constraints.new
+mv constraints.new constraints.txt
+```
+
+Then regenerate the script and run it: pip changes each installed package whose
+version differs from the lock and leaves the others in place.
 
 ### Removing stacks that are no longer configured
 
@@ -343,12 +543,15 @@ configuration, for example because a newer `spack.packages_ref` moves a
 environment, and module remain usable. Set `"prune": true` to remove them.
 After every configured stack installs successfully, the script then:
 
-1. removes each `FAMILY-X.Y.Z-mpich-M.Y.Z` environment that is not configured,
-   together with its `opensn/FAMILY/FAMILY-X.Y.Z/mpich-M.Y.Z` view and virtual
-   environment;
-2. removes the compiler view and module of each removed stack whose compiler
-   is no longer configured at all (a stack that only changed MPICH versions
-   keeps them); and
+1. removes each `FAMILY-X.Y.Z-mpich-M.Y.Z` or
+   `gcc-X.Y.Z-cuda-C.Y.Z-mpich-M.Y.Z` environment that is not configured,
+   together with its view and virtual environment under
+   `opensn/FAMILY/FAMILY-X.Y.Z`;
+2. removes the module (`modulefiles/opensn/FAMILY/X.Y.Z`, or
+   `modulefiles/opensn/gcc-cuda/X.Y.Z`) of each removed stack that is no longer
+   configured at all, and for a removed CPU stack also its compiler view (a
+   stack that only changed MPICH or CUDA versions keeps them; a CUDA stack never
+   removes the compiler view of its GCC stack); and
 3. runs `spack gc -b`, keeping every package, including build dependencies,
    that any remaining environment under `root/.spack/environments` needs.
 
@@ -399,10 +602,18 @@ generated. To update it:
    - `petsc` makes `superlu-dist` available without `+fortran`.
    - `superlu-dist` makes its Fortran interface optional.
    - `scnlib` disables two benchmark targets.
+   - `adiak` and `papi` drop a generated, unconditional `fortran` build
+     dependency, so Caliper builds without a Fortran compiler.
+   - `comgr` and `hipcc` drop a generated, unconditional `fortran` build
+     dependency, so ROCm builds without a Fortran compiler.
+   - `llvm-amdgpu` leaves `FLANG_RUNTIME_F128_MATH_LIB` unset instead of
+     `libquadmath`, which only a GCC built with Fortran provides. AMD's Flang is
+     still built, without `REAL(16)` math through libquadmath; HIP does not use it.
 
    If upstream has fixed one of these, delete that overlay. The `petsc` and
    `superlu-dist` overlays also remove an inherited unconditional `fortran`
-   build dependency through Spack internals; if those internals change, Spack
+   build dependency through Spack internals, as do `comgr` and `hipcc`; if
+   those internals change, Spack
    reports a `TypeError` from the overlay when it loads the recipe.
    `"$spack" info petsc` and `"$spack" info superlu-dist` load both overlays.
 4. Set the new hash in your configuration (and in `DEFAULT_PACKAGES_REF` and
