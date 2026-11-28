@@ -3,6 +3,7 @@
 import copy
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -12,8 +13,8 @@ import check_compilers
 import install
 
 CONFIG = {
-    "python": "3.13.13",
-    "mpich": "5.0.2",
+    "python": "3.13.17",
+    "mpich": "4.3.2",
     "dependencies": copy.deepcopy(install.DEPENDENCIES),
     "compilers": [
         {"family": "gcc", "version": "16.2.0"},
@@ -21,6 +22,23 @@ CONFIG = {
         {"family": "oneapi", "version": "2026.1.1", "gcc_toolchain": "16.2.0"},
     ],
 }
+
+
+INSTALLER = "/opt/local/.spack/installer"
+CHECK = f"python3 {INSTALLER}/check_compilers.py "
+PINNED = f"-m pip install -c {INSTALLER}/constraints.txt"
+
+
+def body(script):
+    """Return the script without the section that writes this project's files into the
+    installation, whose recipes would otherwise match the assertions about the script."""
+    start = script.index(f"rm -rf -- {INSTALLER}\n")
+    end = script.index("\n", script.index('cp -- "${BASH_SOURCE[0]}"', start))
+    return script[:start] + script[end + 1:]
+
+
+def generate(config):
+    return body(install.generate(install.validate(copy.deepcopy(config))))
 
 
 def heredoc(script, path):
@@ -64,7 +82,7 @@ class InstallerTests(unittest.TestCase):
                          compatible)
 
     def test_generated_installer(self):
-        script = install.generate(install.validate(CONFIG))
+        script = generate(CONFIG)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "install.sh"
             path.write_text(script)
@@ -76,33 +94,34 @@ class InstallerTests(unittest.TestCase):
         # The shared Python and tool environments reuse their own installations on a rerun;
         # the stacks reuse only packages built with their compilers.
         self.assertNotIn("reuse: false", script)
-        self.assertEqual(script.count("reuse: true"), 3)
+        # Python, Doxygen, Pandoc, Coveralls, and OpenMC.
+        self.assertEqual(script.count("reuse: true"), 5)
         for stack in script.split("- group: compiler")[1:]:
             self.assertNotIn("reuse: true", stack.split("OPENSN_EOF")[0])
         self.assertEqual(script.count("roots: true"), 3)
         self.assertEqual(script.count("- type: local"), 3)
         self.assertEqual(script.count("- type: external"), 3)
         common = script.split("- group: compiler", 1)[0]
-        self.assertIn("- python@3.13.13+shared~libxml2", common)
+        self.assertIn("- python@3.13.17+shared~libxml2", common)
         self.assertIn("- cmake@3.31.12", common)
         self.assertIn("- gmake@4.4.1", common)
         self.assertNotIn("  - py-", common)
-        pinned = "-m pip install -c " + str(install.PROJECT / "constraints.txt")
-        self.assertIn(pinned + " -r " + str(install.PROJECT / "python-requirements.txt"), common)
-        self.assertIn(pinned + " -r " + str(install.PROJECT / "documentation-requirements.txt"),
-                      common)
+        pinned = PINNED
+        self.assertIn(pinned + f" -r {INSTALLER}/python-requirements.txt", common)
+        self.assertIn(pinned + f" -r {INSTALLER}/documentation-requirements.txt", common)
         self.assertIn(pinned + " --upgrade pip setuptools wheel", common)
-        # Every pip install uses the constraints: the shared environment, and each stack's
-        # upgrade of pip, setuptools, and wheel and its mpi4py.
+        # Every pip install uses the constraints: the shared environment, OpenMC's Python API,
+        # and each stack's upgrade of pip, setuptools, and wheel, its mpi4py, and its h5py.
         self.assertEqual(script.count(" -m pip install "), script.count(pinned))
-        self.assertEqual(script.count(pinned), 3 + 2 * 3)
+        self.assertEqual(script.count(pinned), 3 + 1 + 3 * 3)
         self.assertIn("assert not h5py.get_config().mpi", common)
         no_docs = copy.deepcopy(CONFIG)
         no_docs["docs"] = False
         self.assertNotIn("documentation-requirements.txt",
-                         install.generate(install.validate(no_docs)))
+                         generate(no_docs))
         tool_requirements = (install.PROJECT / "python-requirements.txt").read_text()
-        for package in ("pybind11", "numpy", "matplotlib", "h5py"):
+        for package in ("pybind11", "numpy", "matplotlib", "h5py", "pytest", "scipy", "meshio",
+                        "pyvista", "vtk", "pandas", "uncertainties", "endf", "setuptools-scm"):
             self.assertIn(package, tool_requirements.splitlines())
         doc_requirements = (
             install.PROJECT / "documentation-requirements.txt"
@@ -118,29 +137,33 @@ class InstallerTests(unittest.TestCase):
         self.assertLess(script.index("concretize -f", script.index("Concretizing gcc 16.2.0")), mkl)
         self.assertLess(mkl, script.index("==> Installing gcc 16.2.0"))
         self.assertIn("config:build_stage:[/tmp/opensn-toolchains/spack-stage]", script)
-        self.assertIn("- doxygen@1.17.0", script)
-        self.assertIn("- pandoc@3.7.0.2", script)
-        self.assertIn("/opt/local/tools/doxygen/1.17.0/view", script)
-        self.assertIn("/opt/local/tools/pandoc/3.7.0.2/view", script)
+        self.assertIn("- doxygen@1.18.0", script)
+        self.assertIn("- pandoc@3.13", script)
+        self.assertIn("/opt/local/tools/doxygen/1.18.0/view", script)
+        self.assertIn("/opt/local/tools/pandoc/3.13/view", script)
         self.assertIn("doxygen --version", script)
         self.assertIn("pandoc --version", script)
         compiler = "- gcc@16.2.0 languages:=c,c++"
         self.assertIn(compiler, script)
         self.assertNotIn("opensn-develop", script)
         self.assertNotIn("opensn@", script)
-        self.assertIn("mpicpp-lite@2.7.1 %gcc@16.2.0 ^mpich@5.0.2", script)
-        self.assertIn("petsc@3.26.0+mpi+double~complex+int64", script)
-        self.assertIn("^hypre@3.0.0", script)
+        self.assertIn("mpicpp-lite@3.1.0 %gcc@16.2.0 ^mpich@4.3.2", script)
+        self.assertIn("precice@3.5.0 %gcc@16.2.0 ^mpich@4.3.2", script)
+        self.assertNotIn("librom@", script)
+        self.assertNotIn("openfoam-org@", script)
+        self.assertNotIn("netlib-scalapack@", script)
+        self.assertIn("petsc@3.26.1+mpi+double~complex+int64", script)
+        self.assertIn("^hypre@3.2.1", script)
         self.assertIn("^superlu-dist@9.2.1~fortran", script)
         self.assertIn("+hypre+superlu-dist~fortran %gcc@16.2.0", script)
-        self.assertIn("^scotch@7.0.16~fortran", script)
-        self.assertIn("mpich@5.0.2~fortran %gcc@16.2.0", script)
-        self.assertNotIn("mpich@5.0.2+fortran", script)
+        self.assertIn("^scotch@7.0.18~fortran", script)
+        self.assertIn("mpich@4.3.2~fortran %gcc@16.2.0", script)
+        self.assertNotIn("mpich@4.3.2+fortran", script)
         self.assertNotIn("gfortran", script)
         self.assertNotIn("+flang", script)
         self.assertNotIn("^intel-oneapi-mkl", script)
         self.assertNotIn("^openblas", script)
-        self.assertEqual(script.count('require: "@2026.1.0"'), 3)
+        self.assertEqual(script.count('require: "@2026.2.0"'), 3)
         self.assertEqual(script.count('require: "@0.3.34~fortran"'), 3)
         self.assertEqual(script.count('- spec: "^[virtuals=blas,lapack] intel-oneapi-mkl"\n'
                                       '        when: "target=x86_64:"'), 9)
@@ -149,7 +172,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("needs: [compiler]", script)
         self.assertIn("group: compiler", script)
         self.assertIn("group: stack", script)
-        self.assertIn("Concretizing gcc 16.2.0 / MPICH 5.0.2", script)
+        self.assertIn("Concretizing gcc 16.2.0 / MPICH 4.3.2", script)
         self.assertIn("/opt/local/compilers/gcc/16.2.0/view", script)
         self.assertIn("llvm@23.1.2+clang+lld+lldb~flang", script)
         self.assertIn("%llvm@23.1.2", script)
@@ -159,7 +182,7 @@ class InstallerTests(unittest.TestCase):
         # The stacks' only externals are the shared Python, CMake, and GNU Make.
         self.assertEqual(script.count("      externals:\n"), 9)
         self.assertNotIn("languages='c,c++'", script)
-        self.assertEqual(script.count('spec: "python@3.13.13+shared~libxml2"'), 3)
+        self.assertEqual(script.count('spec: "python@3.13.17+shared~libxml2"'), 3)
         self.assertEqual(script.count('spec: "cmake@3.31.12"'), 3)
         self.assertEqual(script.count('spec: "gmake@4.4.1"'), 3)
         self.assertEqual(script.count('require: "~llvm"'), 3)
@@ -199,17 +222,18 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("--exclude curl", script)
         self.assertIn("config --scope user remove packages:curl", script)
         self.assertNotIn("external find --all", script)
-        self.assertEqual(script.count("env view regenerate"), 6)
+        self.assertEqual(script.count("env view regenerate"), 8)
         self.assertNotIn("externals::", script)
         # Each environment requires its C and C++ compilers and checks them after concretizing;
         # the stacks also reject any Fortran compiler.
-        check = "python3 " + str(install.PROJECT / "check_compilers.py") + " "
-        self.assertEqual(script.count("concretize -f\n" + check), 6)
+        check = CHECK
+        self.assertEqual(script.count("concretize -f\n" + check), 8)
         for env, providers, fortran in (
-                ("python-3.13.13", "gcc", 1), ("doxygen-1.17.0", "gcc", 1),
-                ("pandoc-3.7.0.2", "gcc", 1), ("gcc-16.2.0-mpich-5.0.2", "gcc", 0),
-                ("clang-23.1.2-mpich-5.0.2", "gcc,llvm", 0),
-                ("oneapi-2026.1.1-mpich-5.0.2", "gcc,intel-oneapi-compilers", 0)):
+                ("python-3.13.17", "gcc", 1), ("doxygen-1.18.0", "gcc", 1),
+                ("pandoc-3.13", "gcc", 1), ("coveralls-0.6.22", "gcc", 1),
+                ("openmc-0.16.0", "gcc", 0), ("gcc-16.2.0-mpich-4.3.2", "gcc", 0),
+                ("clang-23.1.2-mpich-4.3.2", "gcc,llvm", 0),
+                ("oneapi-2026.1.1-mpich-4.3.2", "gcc,intel-oneapi-compilers", 0)):
             with self.subTest(env=env):
                 self.assertIn(f"{check}/opt/local/.spack/environments/{env}/spack.lock "
                               f"{providers} {fortran}\n", script)
@@ -221,20 +245,21 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn("+cuda", script)
         for family, release in (("gcc", "16.2.0"), ("clang", "23.1.2"), ("oneapi", "2026.1.1")):
             self.assertIn(f"cat > /opt/local/modulefiles/opensn/{family}/{release} <<", script)
-        self.assertIn("cat > /opt/local/modulefiles/doxygen/1.17.0 <<", script)
+        self.assertIn("cat > /opt/local/modulefiles/doxygen/1.18.0 <<", script)
         self.assertNotIn("/opt/local/modules/", script)
 
     def test_modules(self):
-        script = install.generate(install.validate(CONFIG))
+        script = generate(CONFIG)
         modules = [x.split("OPENSN_EOF", 1)[0] for x in script.split("#%Module1.0\n")[1:]]
-        self.assertEqual(len(modules), 5)
+        # Three stacks, Doxygen, Pandoc, Coveralls, and OpenMC.
+        self.assertEqual(len(modules), 7)
         for module in modules:
             preamble = "\n".join(f"proc {x} {{args}} {{}}" for x in
                                  ["module-whatis", "conflict", "setenv", "prepend-path"])
             subprocess.run(["tclsh"], input=preamble + "\n" + module, text=True, check=True)
             self.assertNotIn(".spack", module)
         stack_modules = [module for module in modules if "module-whatis \"OpenSn " in module
-                         and "documentation tool" not in module]
+                         and "development tool" not in module]
         self.assertEqual(len(stack_modules), 3)
         for module in stack_modules:
             self.assertIn("setenv VIRTUAL_ENV", module)
@@ -244,23 +269,24 @@ class InstallerTests(unittest.TestCase):
             self.assertIn("/venv/bin/python", module)
             self.assertIn("setenv pybind11_DIR", module)
             self.assertIn("/opt/local/compilers/", module)
-            self.assertIn("/opt/local/python/python-3.13.13/bin", module)
+            self.assertIn("/opt/local/python/python-3.13.17/bin", module)
             self.assertIn("prepend-path LD_PRELOAD", module)
             self.assertIn("setenv HIPFLAGS --gcc-toolchain=/opt/local/compilers/gcc/16.2.0/view",
                           module)
-            self.assertIn("setenv CLANG_FORMAT /opt/local/python/common-3.13.13/bin/clang-format",
+            self.assertIn("setenv CLANG_FORMAT /opt/local/python/common-3.13.17/bin/clang-format",
                           module)
             self.assertIn("prepend-path JUPYTER_PATH "
-                          "/opt/local/python/common-3.13.13/share/jupyter", module)
+                          "/opt/local/python/common-3.13.17/share/jupyter", module)
             self.assertRegex(module, r'setenv SPHINXBUILD "/opt/local/opensn/\S+/venv/bin/python '
                                      r'-m sphinx"')
             self.assertIn("/lib64/libstdc++.so.6", module)
-        doxygen = next(module for module in modules if "documentation tool doxygen" in module)
-        self.assertIn("setenv DOXYGEN_ROOT /opt/local/tools/doxygen/1.17.0/view", doxygen)
-        self.assertIn("prepend-path PATH /opt/local/tools/doxygen/1.17.0/view/bin", doxygen)
-        pandoc = next(module for module in modules if "documentation tool pandoc" in module)
-        self.assertIn("setenv PANDOC_ROOT /opt/local/tools/pandoc/3.7.0.2/view", pandoc)
-        self.assertIn("prepend-path PATH /opt/local/tools/pandoc/3.7.0.2/view/bin", pandoc)
+            self.assertIn("prepend-path PKG_CONFIG_PATH /opt/local/opensn/", module)
+        doxygen = next(module for module in modules if "development tool doxygen" in module)
+        self.assertIn("setenv DOXYGEN_ROOT /opt/local/tools/doxygen/1.18.0/view", doxygen)
+        self.assertIn("prepend-path PATH /opt/local/tools/doxygen/1.18.0/view/bin", doxygen)
+        pandoc = next(module for module in modules if "development tool pandoc" in module)
+        self.assertIn("setenv PANDOC_ROOT /opt/local/tools/pandoc/3.13/view", pandoc)
+        self.assertIn("prepend-path PATH /opt/local/tools/pandoc/3.13/view/bin", pandoc)
         oneapi = next(module for module in stack_modules if "OpenSn oneapi" in module)
         self.assertIn("/compiler/latest/bin/icx", oneapi)
         self.assertIn("/compiler/latest/bin/icpx", oneapi)
@@ -273,7 +299,7 @@ class InstallerTests(unittest.TestCase):
                 self.assertNotIn("CMPLR_ROOT", module)
 
     def test_gpu_toolkits_are_independent_environments(self):
-        script = install.generate(install.validate(copy.deepcopy(CONFIG)))
+        script = generate(CONFIG)
         self.assertNotIn("cuda@", script)
         self.assertNotIn("hip@", script)
         config = dict(copy.deepcopy(CONFIG), gpu={"cuda": "latest", "rocm": "10.0.0"})
@@ -281,7 +307,7 @@ class InstallerTests(unittest.TestCase):
             resolved = install.validate(config)
         latest.assert_called_once_with("cuda", install.DEFAULT_PACKAGES_REF)
         self.assertEqual(resolved["gpu"], {"cuda": "13.4.1", "rocm": "10.0.0"})
-        script = install.generate(resolved)
+        script = body(install.generate(resolved))
         self.assertIn("  - cuda@13.4.1\n  view: /opt/local/gpu/cuda/13.4.1/view", script)
         self.assertIn("  - hip@10.0.0\n  view: /opt/local/gpu/rocm/10.0.0/view", script)
         self.assertIn('case "$(uname -m)" in x86_64|aarch64)', script)
@@ -308,11 +334,11 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(install.gpu_release("rocm"), "10.0.0")
 
     def test_prune_is_opt_in(self):
-        script = install.generate(install.validate(copy.deepcopy(CONFIG)))
+        script = generate(CONFIG)
         self.assertNotIn("gc -y", script)
-        script = install.generate(install.validate(dict(copy.deepcopy(CONFIG), prune=True)))
-        self.assertIn("keep_stacks=' gcc-16.2.0-mpich-5.0.2 clang-23.1.2-mpich-5.0.2 "
-                      "oneapi-2026.1.1-mpich-5.0.2 '", script)
+        script = generate(dict(copy.deepcopy(CONFIG), prune=True))
+        self.assertIn("keep_stacks=' gcc-16.2.0-mpich-4.3.2 clang-23.1.2-mpich-4.3.2 "
+                      "oneapi-2026.1.1-mpich-4.3.2 '", script)
         self.assertLess(script.rindex("install -j"), script.index("Pruning stacks"))
         with self.assertRaises(ValueError):
             install.validate(dict(copy.deepcopy(CONFIG), prune="yes"))
@@ -322,14 +348,14 @@ class InstallerTests(unittest.TestCase):
             root = Path(tmp)
             envs = root / ".spack/environments"
             paths = {
-                "env_keep": envs / "gcc-16.2.0-mpich-5.0.2",
+                "env_keep": envs / "gcc-16.2.0-mpich-4.3.2",
                 "env_old_mpich": envs / "gcc-16.2.0-mpich-4.3.0",
-                "env_old_gcc": envs / "gcc-13.4.0-mpich-5.0.2",
-                "env_python": envs / "python-3.13.13",
+                "env_old_gcc": envs / "gcc-13.4.0-mpich-4.3.2",
+                "env_python": envs / "python-3.13.17",
                 "env_unknown": envs / "custom-mpich-x",
-                "stack_keep": root / "opensn/gcc/gcc-16.2.0/mpich-5.0.2",
+                "stack_keep": root / "opensn/gcc/gcc-16.2.0/mpich-4.3.2",
                 "stack_old_mpich": root / "opensn/gcc/gcc-16.2.0/mpich-4.3.0",
-                "stack_old_gcc": root / "opensn/gcc/gcc-13.4.0/mpich-5.0.2",
+                "stack_old_gcc": root / "opensn/gcc/gcc-13.4.0/mpich-4.3.2",
                 "compiler_keep": root / "compilers/gcc/16.2.0/view",
                 "compiler_old": root / "compilers/gcc/13.4.0/view",
             }
@@ -342,7 +368,7 @@ class InstallerTests(unittest.TestCase):
             stub = root / "spack"
             stub.write_text(f'#!/bin/sh\necho "$@" > {log}\n')
             stub.chmod(0o755)
-            lines = install.prune_lines(root, envs, ["gcc-16.2.0-mpich-5.0.2"], ["gcc/16.2.0"])
+            lines = install.prune_lines(root, envs, ["gcc-16.2.0-mpich-4.3.2"], ["gcc/16.2.0"])
             script = "set -euo pipefail\n" + f"spack={stub}\n" + "\n".join(lines) + "\n"
             subprocess.run(["bash"], input=script, text=True, check=True, capture_output=True)
             for key in ("env_keep", "env_python", "env_unknown", "stack_keep", "compiler_keep"):
@@ -356,11 +382,11 @@ class InstallerTests(unittest.TestCase):
             gc = log.read_text().split()
             self.assertEqual(gc[:3], ["gc", "-y", "-b"])
             kept = {Path(x).name for x in gc[3:] if x != "-e"}
-            self.assertEqual(kept, {"gcc-16.2.0-mpich-5.0.2", "python-3.13.13",
+            self.assertEqual(kept, {"gcc-16.2.0-mpich-4.3.2", "python-3.13.17",
                                     "custom-mpich-x"})
 
     def test_stack_modules_conflict_and_skip_hipflags_on_nvidia(self):
-        script = install.generate(install.validate(CONFIG))
+        script = generate(CONFIG)
         module = heredoc(script, "/opt/local/modulefiles/opensn/gcc/16.2.0")
         self.assertIn("conflict opensn/gcc opensn/gcc-cuda opensn/clang opensn/oneapi", module)
         preamble = "\n".join(f"proc {x} {{args}} {{}}"
@@ -387,18 +413,18 @@ class InstallerTests(unittest.TestCase):
         resolved = install.validate(self.cuda_config())
         self.assertEqual([(x["family"], "cuda" in x) for x in resolved["compilers"]],
                          [("gcc", False), ("clang", False), ("oneapi", False), ("gcc", True)])
-        self.assertEqual(resolved["compilers"][0]["dependencies"]["hypre"], "3.0.0")
+        self.assertEqual(resolved["compilers"][0]["dependencies"]["hypre"], "3.2.1")
         self.assertEqual(resolved["compilers"][-1]["dependencies"]["hypre"], "3.2.0")
-        script = install.generate(resolved)
+        script = body(install.generate(resolved))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "install.sh"
             path.write_text(script)
             subprocess.run(["bash", "-n", path], check=True)
-        env = "/opt/local/.spack/environments/gcc-16.2.0-cuda-13.4.1-mpich-5.0.2/spack.yaml"
+        env = "/opt/local/.spack/environments/gcc-16.2.0-cuda-13.4.1-mpich-4.3.2/spack.yaml"
         start = script.index(f"cat > {env}")
         manifest = script[start:script.index("OPENSN_EOF", script.index("\n", start) + 1)]
         self.assertIn("    - gcc@16.2.0 languages:=c,c++", manifest)
-        self.assertIn("mpich@5.0.2~fortran+cuda cuda_arch=89 %gcc@16.2.0 ^cuda@13.4.1 "
+        self.assertIn("mpich@4.3.2~fortran+cuda cuda_arch=89 %gcc@16.2.0 ^cuda@13.4.1 "
                       "^libfabric+cuda_dlopen\n", manifest)
         self.assertIn("caliper@2.15.0+mpi~gotcha~kokkos+cuda cuda_arch=89 %gcc@16.2.0", manifest)
         self.assertIn("+hypre+superlu-dist~fortran+cuda cuda_arch=89 %gcc@16.2.0", manifest)
@@ -407,10 +433,10 @@ class InstallerTests(unittest.TestCase):
         self.assertIn(CUDA_EXTERNAL, manifest)
         # The compiler view belongs to the GCC stack; the CUDA stack has only its own view.
         self.assertNotIn("/opt/local/compilers/gcc/16.2.0/view\n      group: compiler", manifest)
-        self.assertIn("root: /opt/local/opensn/gcc/gcc-16.2.0/cuda-13.4.1-mpich-5.0.2/view",
+        self.assertIn("root: /opt/local/opensn/gcc/gcc-16.2.0/cuda-13.4.1-mpich-4.3.2/view",
                       manifest)
-        self.assertLess(script.index("==> Installing gcc 16.2.0 / MPICH 5.0.2"),
-                        script.index("==> Installing gcc 16.2.0 / CUDA 13.4.1 / MPICH 5.0.2"))
+        self.assertLess(script.index("==> Installing gcc 16.2.0 / MPICH 4.3.2"),
+                        script.index("==> Installing gcc 16.2.0 / CUDA 13.4.1 / MPICH 4.3.2"))
         self.assertLess(script.rindex('case "$(uname -m)" in x86_64|aarch64)'), start)
         cuda_section = script[start:]
         self.assertEqual(script.count("--with-cuda"), 1)
@@ -422,13 +448,13 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("setenv CUDA_HOME /opt/local/gpu/cuda/13.4.1/view", module)
         self.assertIn("setenv CUDAARCHS 89", module)
         self.assertIn("setenv OPENSN_STACK "
-                      "/opt/local/opensn/gcc/gcc-16.2.0/cuda-13.4.1-mpich-5.0.2/view", module)
+                      "/opt/local/opensn/gcc/gcc-16.2.0/cuda-13.4.1-mpich-4.3.2/view", module)
         self.assertIn("setenv CC /opt/local/compilers/gcc/16.2.0/view/bin/gcc", module)
         preamble = "\n".join(f"proc {x} {{args}} {{}}"
                              for x in ["module-whatis", "conflict", "setenv", "prepend-path"])
         subprocess.run(["tclsh"], input=preamble + "\n" + module, text=True, check=True)
         multi = install.validate(self.cuda_config(cuda_arch="80,90a"))
-        self.assertIn("setenv CUDAARCHS 80;90a", install.generate(multi))
+        self.assertIn("setenv CUDAARCHS 80;90a", body(install.generate(multi)))
 
     def test_cuda_stack_latest_gcc(self):
         config = self.cuda_config(version="latest")
@@ -448,7 +474,7 @@ class InstallerTests(unittest.TestCase):
 
     def test_hip_nvidia(self):
         config = dict(copy.deepcopy(CONFIG), gpu={"hip_nvidia": "7.1.1", "cuda": "13.4.1"})
-        script = install.generate(install.validate(config))
+        script = generate(config)
         self.assertIn("  - hip@7.1.1~rocm+cuda ^cuda@13.4.1\n"
                       "  view: /opt/local/gpu/hip-nvidia/7.1.1/view", script)
         self.assertIn(CUDA_EXTERNAL, script)
@@ -470,11 +496,11 @@ class InstallerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             envs = root / ".spack/environments"
-            cuda_env = envs / "gcc-16.2.0-cuda-13.4.1-mpich-5.0.2"
-            cuda_stack = root / "opensn/gcc/gcc-16.2.0/cuda-13.4.1-mpich-5.0.2"
-            plain_stack = root / "opensn/gcc/gcc-16.2.0/mpich-5.0.2"
+            cuda_env = envs / "gcc-16.2.0-cuda-13.4.1-mpich-4.3.2"
+            cuda_stack = root / "opensn/gcc/gcc-16.2.0/cuda-13.4.1-mpich-4.3.2"
+            plain_stack = root / "opensn/gcc/gcc-16.2.0/mpich-4.3.2"
             compiler = root / "compilers/gcc/16.2.0/view"
-            for path in (cuda_env, envs / "gcc-16.2.0-mpich-5.0.2", cuda_stack, plain_stack,
+            for path in (cuda_env, envs / "gcc-16.2.0-mpich-4.3.2", cuda_stack, plain_stack,
                          compiler):
                 path.mkdir(parents=True)
             modules = root / "modulefiles/opensn"
@@ -484,7 +510,7 @@ class InstallerTests(unittest.TestCase):
             stub = root / "spack"
             stub.write_text("#!/bin/sh\n")
             stub.chmod(0o755)
-            lines = install.prune_lines(root, envs, ["gcc-16.2.0-mpich-5.0.2"], ["gcc/16.2.0"])
+            lines = install.prune_lines(root, envs, ["gcc-16.2.0-mpich-4.3.2"], ["gcc/16.2.0"])
             script = "set -euo pipefail\n" + f"spack={stub}\n" + "\n".join(lines) + "\n"
             subprocess.run(["bash"], input=script, text=True, check=True, capture_output=True)
             self.assertFalse(cuda_env.exists())
@@ -494,7 +520,7 @@ class InstallerTests(unittest.TestCase):
                 self.assertTrue(path.exists(), path)
 
     def test_petsc_blas_check(self):
-        script = install.generate(install.validate(CONFIG))
+        script = generate(CONFIG)
         self.assertEqual(script.count("petsc_libs=$(ldd "), 3)
         self.assertLess(script.index("petsc_libs=$(ldd /opt/local/opensn/gcc/gcc-16.2.0/"),
                         script.index("==> Concretizing clang"))
@@ -515,7 +541,7 @@ class InstallerTests(unittest.TestCase):
             spack = root / "spack"
             spack.write_text(f"#!/bin/sh\necho {mkl}\n")
             spack.chmod(0o755)
-            lines = install.blas_check_lines(env, view, "gcc 16.2.0 / MPICH 5.0.2")
+            lines = install.blas_check_lines(env, view, "gcc 16.2.0 / MPICH 4.3.2")
             cases = [("x86_64", mkl_ldd, True), ("x86_64", mkl_ldd + openblas, False),
                      ("x86_64", openblas, False),
                      ("x86_64", mkl_ldd.replace(str(mkl), "/usr/lib"), False),
@@ -532,10 +558,10 @@ class InstallerTests(unittest.TestCase):
                                             capture_output=True)
                     self.assertEqual(result.returncode == 0, ok, result.stderr)
                     if not ok:
-                        self.assertIn("PETSc in gcc 16.2.0 / MPICH 5.0.2", result.stderr)
+                        self.assertIn("PETSc in gcc 16.2.0 / MPICH 4.3.2", result.stderr)
 
     def test_selected_petsc_version(self):
-        self.assertEqual(install.DEPENDENCIES["petsc"], "3.26.0")
+        self.assertEqual(install.DEPENDENCIES["petsc"], "3.26.1")
 
     def test_petsc_overlay_allows_superlu_dist_without_fortran(self):
         recipe = (install.PROJECT / "spack/packages/petsc/package.py").read_text()
@@ -545,13 +571,14 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn("version(", recipe)
 
     def test_overlays_drop_generated_fortran_dependency(self):
-        for name, cls in (("comgr", "Comgr"), ("hipcc", "Hipcc"), ("adiak", "Adiak"),
-                          ("papi", "Papi")):
+        for name, cls in (("comgr", "Comgr"), ("adiak", "Adiak"), ("papi", "Papi"),
+                          ("precice", "Precice")):
             with self.subTest(package=name):
                 recipe = (install.PROJECT / f"spack/packages/{name}/package.py").read_text()
                 self.assertIn(f"class {cls}(Builtin{cls}):", recipe)
                 self.assertIn("_is_unconditional_fortran(directive)", recipe)
-                self.assertNotIn("version(", recipe)
+                if name != "precice":
+                    self.assertNotIn("version(", recipe)
         papi = (install.PROJECT / "spack/packages/papi/package.py").read_text()
         self.assertIn('super().configure_args() + ["--disable-fortran"]', papi)
 
@@ -578,6 +605,8 @@ class InstallerTests(unittest.TestCase):
         # Released versions are checksummed archives, not git tags.
         self.assertNotIn("tag=", recipe)
         self.assertIn('version("2.7.1", sha256=', recipe)
+        self.assertIn('version("3.1.0", sha256=', recipe)
+        self.assertEqual(install.DEPENDENCIES["mpicpp-lite"], "3.1.0")
 
     def test_scnlib_overlay_disables_all_benchmarks(self):
         recipe = (install.PROJECT / "spack/packages/scnlib/package.py").read_text()
@@ -586,8 +615,8 @@ class InstallerTests(unittest.TestCase):
 
     def test_gpu_environment_compilers(self):
         config = dict(copy.deepcopy(CONFIG), gpu={"cuda": "13.4.1", "rocm": "10.0.0"})
-        script = install.generate(install.validate(config))
-        check = "python3 " + str(install.PROJECT / "check_compilers.py") + " "
+        script = generate(config)
+        check = CHECK
         self.assertIn(check + "/opt/local/.spack/environments/rocm-10.0.0/spack.lock "
                       "gcc,llvm-amdgpu 1\n", script)
         self.assertIn(check + "/opt/local/.spack/environments/cuda-13.4.1/spack.lock gcc 1\n",
@@ -612,6 +641,193 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(check_compilers.unexpected(fortran, {"gcc"}, False),
                          ["zlib -> gcc (fortran)"])
         self.assertEqual(check_compilers.unexpected(fortran, {"gcc"}, True), [])
+        # Only the named packages may use a Fortran compiler.
+        self.assertEqual(check_compilers.unexpected(fortran, {"gcc"}, {"zlib"}), [])
+        self.assertEqual(check_compilers.unexpected(fortran, {"gcc"}, {"mpich"}),
+                         ["zlib -> gcc (fortran)"])
+
+    def test_installation_is_self_contained(self):
+        """The script writes this project's recipes, scripts, and Python requirements into the
+        installation and uses only those copies, so the installation needs no checkout."""
+        config = dict(copy.deepcopy(CONFIG), root="/opt/local/toolchains/a",
+                      applications="gcc/16.2.0")
+        script = install.generate(install.validate(config))
+        installer = "/opt/local/toolchains/a/.spack/installer"
+        self.assertNotIn(str(install.PROJECT), script)
+        self.assertIn(f"rm -rf -- {installer}\n", script)
+        self.assertIn(f'"$spack" repo add {installer}/spack', script)
+        for name in install.INSTALLER_FILES:
+            self.assertEqual(heredoc(script, f"{installer}/{name}"),
+                             (install.PROJECT / name).read_text())
+        recipes = sorted(x for x in (install.PROJECT / "spack").rglob("*")
+                         if x.is_file() and "__pycache__" not in x.parts)
+        self.assertIn(install.PROJECT / "spack/repo.yaml", recipes)
+        for path in recipes:
+            with self.subTest(path=path):
+                relative = path.relative_to(install.PROJECT)
+                self.assertEqual(heredoc(script, f"{installer}/{relative}"), path.read_text())
+        self.assertIn(f"chmod 755 {installer}/spack/packages/openfoam-org/assets/bin/foamEtcFile",
+                      script)
+        self.assertFalse((install.PROJECT / "spack/packages/hipcc").exists())
+        saved = json.loads(heredoc(script, f"{installer}/config.json"))
+        self.assertEqual(saved["root"], "/opt/local/toolchains/a")
+        self.assertEqual(saved["applications"], "16.2.0")
+        self.assertIn(f'cp -- "${{BASH_SOURCE[0]}}" {installer}/install.sh', script)
+        # Everything else is under the root or the work directory.
+        self.assertIn("export PIP_CACHE_DIR=/tmp/opensn-toolchains/pip-cache", script)
+        self.assertIn("export PYTHONNOUSERSITE=1", script)
+        for path in re.findall(r"cat > (\S+) <<", script):
+            self.assertTrue(path.startswith("/opt/local/toolchains/a/"), path)
+        # The copies come first: Spack reads the overlay repository and the checker from them.
+        self.assertLess(script.index(f"cat > {installer}/check_compilers.py"),
+                        script.index("concretize -f"))
+
+    def test_add_file_rejects_delimiter(self):
+        with self.assertRaises(ValueError):
+            install.add_file([], "/x", "a\nOPENSN_EOF\nb")
+
+    def test_applications_stack(self):
+        config = dict(copy.deepcopy(CONFIG), applications="gcc/latest")
+        config["compilers"].insert(1, {"family": "gcc", "version": "15.3.0"})
+        resolved = install.validate(config)
+        self.assertEqual(resolved["applications"], "16.2.0")
+        script = body(install.generate(resolved))
+        env = "/opt/local/.spack/environments/gcc-16.2.0-mpich-4.3.2/spack.yaml"
+        manifest = heredoc(script, env)
+        self.assertIn("    - gcc@16.2.0 languages:=c,c++,fortran\n", manifest)
+        self.assertIn("    - mpich@4.3.2+fortran %gcc@16.2.0\n", manifest)
+        self.assertIn("    - netlib-scalapack@2.2.3 %gcc@16.2.0 ^mpich@4.3.2\n", manifest)
+        self.assertIn("    - librom@2026.05.14 %gcc@16.2.0 ^mpich@4.3.2 ^netlib-scalapack@2.2.3 "
+                      "^hdf5@2.2.0\n", manifest)
+        self.assertIn("    - openfoam-org@14+int64 %gcc@16.2.0 ^mpich@4.3.2\n", manifest)
+        self.assertIn("      exclude: [openfoam-org, librom]\n", manifest)
+        self.assertIn("    fortran:\n      require:\n      - any_of: [gcc]\n", manifest)
+        for name in ("netlib-scalapack", "librom"):
+            self.assertIn(f"    {name}:\n      require:\n      - one_of:", manifest)
+        self.assertIn(f"{CHECK}/opt/local/.spack/environments/gcc-16.2.0-mpich-4.3.2/spack.lock "
+                      "gcc mpich,netlib-scalapack,librom\n", script)
+        # The other stacks keep their Fortran-free compilers and MPICH.
+        other = heredoc(script, "/opt/local/.spack/environments/gcc-15.3.0-mpich-4.3.2/spack.yaml")
+        self.assertIn("    - gcc@15.3.0 languages:=c,c++\n", other)
+        self.assertIn("mpich@4.3.2~fortran", other)
+        self.assertNotIn("librom", other)
+        self.assertNotIn("    fortran:", other)
+        # The Clang and oneAPI stacks bootstrap from the same GCC, so they name it identically.
+        clang = heredoc(script,
+                        "/opt/local/.spack/environments/clang-23.1.2-mpich-4.3.2/spack.yaml")
+        self.assertIn("    - gcc@16.2.0 languages:=c,c++,fortran\n", clang)
+        self.assertIn("mpich@4.3.2~fortran", clang)
+        module = heredoc(script, "/opt/local/modulefiles/opensn/gcc/16.2.0")
+        for line in ("setenv FC /opt/local/compilers/gcc/16.2.0/view/bin/gfortran",
+                     "setenv MPIFC /opt/local/opensn/gcc/gcc-16.2.0/mpich-4.3.2/view/bin/mpifort",
+                     "setenv LIBROM_DIR "
+                     "/opt/local/opensn/gcc/gcc-16.2.0/mpich-4.3.2/librom-2026.05.14"):
+            self.assertIn(line, module)
+        librom = "/opt/local/opensn/gcc/gcc-16.2.0/mpich-4.3.2/librom-2026.05.14"
+        self.assertIn(f'location -i librom)" {librom}', script)
+        self.assertIn(f"[[ -f {librom}/lib/libROM.so && -f {librom}/include/librom.h ]]", script)
+        self.assertIn("$FOAM_LIBBIN/$FOAM_MPI/libptscotchDecomp.so", script)
+        self.assertNotIn("setenv FC", heredoc(script, "/opt/local/modulefiles/opensn/gcc/15.3.0"))
+        project = "/opt/local/opensn/gcc/gcc-16.2.0/mpich-4.3.2/openfoam-org-14"
+        self.assertIn(f'location -i openfoam-org)" {project}', script)
+        foam = heredoc(script, "/opt/local/modulefiles/openfoam-org/14")
+        self.assertIn("prereq opensn/gcc/16.2.0", foam)
+        self.assertIn(f"source-sh bash {project}/etc/bashrc", foam)
+        preamble = "\n".join(f"proc {x} {{args}} {{}}" for x in
+                             ["module-whatis", "conflict", "prereq", "source-sh"])
+        subprocess.run(["tclsh"], input=preamble + "\n" + foam, text=True, check=True)
+        # A CUDA stack on the applications GCC reuses that compiler.
+        cuda = dict(self.cuda_config(), applications="gcc/16.2.0")
+        manifest = heredoc(body(install.generate(install.validate(cuda))),
+                           "/opt/local/.spack/environments/gcc-16.2.0-cuda-13.4.1-mpich-4.3.2/"
+                           "spack.yaml")
+        self.assertIn("    - gcc@16.2.0 languages:=c,c++,fortran\n", manifest)
+        self.assertIn("mpich@4.3.2~fortran+cuda", manifest)
+        self.assertNotIn("librom", manifest)
+        for bad in ("clang/23.1.2", "gcc/12.1.0", "gcc", 16):
+            with self.subTest(applications=bad), self.assertRaises(ValueError):
+                install.validate(dict(copy.deepcopy(CONFIG), applications=bad))
+
+    def test_openmc_environment(self):
+        script = generate(CONFIG)
+        env = "/opt/local/.spack/environments/openmc-0.16.0"
+        manifest = heredoc(script, f"{env}/spack.yaml")
+        self.assertIn("  specs:\n  - openmc@0.16.0~mpi+openmp build_type=Release\n  view:",
+                      manifest)
+        self.assertNotIn("dagmc", script)
+        self.assertNotIn("moab", script)
+        self.assertIn("      root: /opt/local/openmc/0.16.0/view\n      link: roots\n", manifest)
+        self.assertIn('    hdf5:\n      require: "@2.2.0+hl~mpi~fortran"', manifest)
+        # The system GCC builds it.
+        self.assertIn('[gcc@$system_gcc]/" ' + f"{env}/spack.yaml", script)
+        self.assertLess(script.index("system_gcc=$("), script.index(f"-e {env} concretize"))
+        self.assertIn(f"{CHECK}{env}/spack.lock gcc 0\n", script)
+        self.assertLess(script.index("Installing OpenMC 0.16.0"), script.index("Concretizing gcc"))
+        self.assertIn(f"rev-parse HEAD) == {install.OPENMC_COMMITS['0.16.0']} ]]", script)
+        self.assertIn("--no-build-isolation /tmp/opensn-toolchains/src/openmc-0.16.0\n", script)
+        self.assertIn("ln -sfn /opt/local/openmc/0.16.0/view/lib/libopenmc.so /opt/local/python/"
+                      "common-3.13.17/lib/python3.13/site-packages/openmc/lib/libopenmc.so", script)
+        self.assertIn("import openmc, openmc.lib", script)
+        module = heredoc(script, "/opt/local/modulefiles/openmc/0.16.0")
+        self.assertIn("prepend-path PATH /opt/local/openmc/0.16.0/view/bin", module)
+        self.assertNotIn("OPENMC_CROSS_SECTIONS", module)
+        self.assertNotIn("sha256sum", script)
+        data = {"url": "https://example.org/endfb80.tar.xz", "sha256": "a" * 64,
+                "cross_sections": "endfb-viii.0-hdf5/cross_sections.xml"}
+        script = generate(dict(copy.deepcopy(CONFIG), openmc_data=data))
+        self.assertIn("echo 'aaaa", script)
+        self.assertIn("| sha256sum -c -", script)
+        xs = "/opt/local/openmc/data/endfb-viii.0-hdf5/cross_sections.xml"
+        self.assertIn(f"setenv OPENMC_CROSS_SECTIONS {xs}",
+                      heredoc(script, "/opt/local/modulefiles/openmc/0.16.0"))
+        self.assertIn(f"[[ -f {xs} ]]\n", script)
+        for bad in (dict(data, sha256="x"), dict(data, url="ftp://x"),
+                    dict(data, cross_sections="../x.xml"), {"url": data["url"]}):
+            with self.subTest(data=bad), self.assertRaises(ValueError):
+                install.validate(dict(copy.deepcopy(CONFIG), openmc_data=bad))
+        with self.assertRaises(ValueError):
+            install.validate(dict(copy.deepcopy(CONFIG), dependencies=dict(
+                CONFIG["dependencies"], openmc="0.15.2")))
+
+    def test_coveralls_tool(self):
+        script = generate(CONFIG)
+        self.assertIn("  - coveralls@0.6.22\n  view: /opt/local/tools/coveralls/0.6.22/view",
+                      script)
+        self.assertIn("/opt/local/tools/coveralls/0.6.22/view/bin/coveralls --version", script)
+        self.assertIn("setenv COVERALLS_ROOT /opt/local/tools/coveralls/0.6.22/view",
+                      heredoc(script, "/opt/local/modulefiles/coveralls/0.6.22"))
+
+    def test_new_recipes(self):
+        def recipe(name):
+            return (install.PROJECT / f"spack/packages/{name}/package.py").read_text()
+
+        librom = recipe("librom")
+        self.assertIn('version("2026.05.14", commit="4de362064727a0c00167c2914af9e89f7f127888")',
+                      librom)
+        self.assertIn('depends_on("fortran", type="build")', librom)
+        self.assertIn('self.define("CMAKE_DISABLE_FIND_PACKAGE_MKL", True)', librom)
+        openmc = recipe("openmc")
+        self.assertIn(f'commit="{install.OPENMC_COMMITS["0.16.0"]}"', openmc)
+        self.assertNotIn("dagmc", openmc)
+        for name in ("dagmc", "moab"):
+            self.assertFalse((install.PROJECT / f"spack/packages/{name}").exists())
+        openfoam = recipe("openfoam-org")
+        self.assertIn('version("14", sha256=', openfoam)
+        self.assertIn('{"SCOTCH_TYPE": "system"}', openfoam)
+        self.assertIn('patch("zero-receive-buffer.patch", when="@3.5.0")', recipe("precice"))
+        patch = (install.PROJECT / "spack/packages/precice/zero-receive-buffer.patch").read_text()
+        self.assertIn("+  std::fill(itemsToReceive.begin(), itemsToReceive.end(), 0.0);", patch)
+        self.assertIn('"0.6.22"', recipe("coveralls"))
+        vtk = recipe("vtk")
+        self.assertIn('depends_on(f"netcdf-c@4.10.0:{_mpi}", when=f"{_when} ^hdf5@2:")', vtk)
+        self.assertIn('depends_on(f"netcdf-c@:4.9.2{_mpi}", when=f"{_when} ^hdf5@:1")', vtk)
+        self.assertIn('self.define("HDF5_IS_PARALLEL", self.spec["hdf5"].satisfies("+mpi"))', vtk)
+        self.assertIn('args.append(self.define("VTK_USE_Wayland", False))', vtk)
+        self.assertIn('patch("isdaoscontainer-free.patch", when="@4.10.0")', recipe("netcdf-c"))
+        fix = (install.PROJECT / "spack/packages/netcdf-c/isdaoscontainer-free.patch").read_text()
+        self.assertIn("+\t    nullfree(xlist);", fix)
+        self.assertTrue(os.access(install.PROJECT / "spack/packages/openfoam-org/assets/bin/"
+                                  "foamEtcFile", os.X_OK))
 
 
 if __name__ == "__main__":

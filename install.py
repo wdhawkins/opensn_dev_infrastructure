@@ -16,27 +16,44 @@ PROJECT = Path(__file__).resolve().parent
 # Installed in this order: HIP on NVIDIA builds against the installed CUDA.
 GPU_KINDS = ("cuda", "rocm", "hip_nvidia")
 STACK_FAMILIES = ("gcc", "gcc-cuda", "clang", "oneapi")
-DEFAULT_PACKAGES_REF = "19c15b598f462517e2d091baa65a86a53c7d36a9"
+DEFAULT_PACKAGES_REF = "dcbd222a1245a48034dcad71132b28befb3b0a46"
 DEPENDENCIES = {
     "cmake": "3.31.12",
     "gmake": "4.4.1",
-    "doxygen": "1.17.0",
-    "pandoc": "3.7.0.2",
+    "doxygen": "1.18.0",
+    "pandoc": "3.13",
+    "coveralls": "0.6.22",
     "googletest": "1.18.0",
-    "mpicpp-lite": "2.7.1",
+    "mpicpp-lite": "3.1.0",
     "boost": "1.90.0",
-    "hdf5": "1.14.6",
-    "vtk": "9.5.1",
+    "hdf5": "2.2.0",
+    "vtk": "9.7.0",
     "caliper": "2.15.0",
-    "petsc": "3.26.0",
-    "hypre": "3.0.0",
+    "petsc": "3.26.1",
+    "hypre": "3.2.1",
     "superlu-dist": "9.2.1",
     "metis": "5.1.0",
     "parmetis": "4.0.3",
-    "scotch": "7.0.16",
+    "scotch": "7.0.18",
     "openblas": "0.3.34",
-    "intel-oneapi-mkl": "2026.1.0",
+    "intel-oneapi-mkl": "2026.2.0",
+    "precice": "3.5.0",
+    # The applications stack only.
+    "netlib-scalapack": "2.2.3",
+    "librom": "2026.05.14",
+    "openfoam-org": "14",
+    # The OpenMC environment.
+    "openmc": "0.16.0",
 }
+# Shared development tools, each in its own environment.
+TOOLS = ("doxygen", "pandoc", "coveralls")
+# Exact commit of each OpenMC release tag, whose Python API the installer installs with pip.
+OPENMC_COMMITS = {"0.16.0": "617d35a5063c57796b43428bc401e627d2011046"}
+# Packages of the applications stack that use its Fortran compiler.
+APPLICATION_FORTRAN = ("mpich", "netlib-scalapack", "librom")
+# Files of this project that the generated script copies into the installation.
+INSTALLER_FILES = ("check_compilers.py", "constraints.txt", "python-requirements.txt",
+                   "documentation-requirements.txt")
 
 
 def quote(value):
@@ -128,7 +145,7 @@ def resolve_compilers(entries, packages_ref=DEFAULT_PACKAGES_REF):
 
 def validate(config):
     allowed = {"root", "work", "jobs", "python", "mpich", "spack", "clang_ptx", "docs",
-               "prune", "gpu", "compilers", "dependencies"}
+               "prune", "gpu", "compilers", "dependencies", "applications", "openmc_data"}
     if set(config) - allowed:
         raise ValueError(f"Unknown configuration keys: {set(config) - allowed}")
     result = copy.deepcopy(config)
@@ -141,8 +158,8 @@ def validate(config):
             raise ValueError(f"{key} must not be /")
     if type(result.setdefault("jobs", 4)) is not int or result["jobs"] < 1:
         raise ValueError("jobs must be a positive integer")
-    result["python"] = version(result.setdefault("python", "3.13.13"))
-    result["mpich"] = version(result.setdefault("mpich", "5.0.2"))
+    result["python"] = version(result.setdefault("python", "3.13.17"))
+    result["mpich"] = version(result.setdefault("mpich", "4.3.2"))
     dependencies = result.get("dependencies")
     if not isinstance(dependencies, dict) or set(dependencies) != set(DEPENDENCIES):
         raise ValueError("dependencies must contain exactly: " + ", ".join(DEPENDENCIES))
@@ -208,6 +225,18 @@ def validate(config):
                              + ", ".join(DEPENDENCIES))
         item["dependencies"] = dict(result["dependencies"], **{
             name: package_version(value) for name, value in overrides.items()})
+    result["applications"] = applications_release(result.get("applications"), known_gcc)
+    if result["dependencies"]["openmc"] not in OPENMC_COMMITS:
+        raise ValueError("openmc must be one of: " + ", ".join(OPENMC_COMMITS))
+    data = result.get("openmc_data")
+    if data is not None:
+        if (not isinstance(data, dict) or set(data) != {"url", "sha256", "cross_sections"}
+                or not re.fullmatch(r"(https|file)://[\w./%~:=?&+-]+", str(data["url"]))
+                or not re.fullmatch(r"[0-9a-f]{64}", str(data["sha256"]))
+                or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", str(data["cross_sections"]))
+                or ".." in data["cross_sections"].split("/")):
+            raise ValueError("openmc_data needs an https:// or file:// url, a sha256, and the "
+                             "relative path of cross_sections.xml in the archive")
     # A GCC stack installs the compilers that the other stacks use, and a CUDA stack reuses
     # the compiler of its GCC stack.
     result["compilers"] = (
@@ -217,7 +246,31 @@ def validate(config):
     return result
 
 
-def language_requirements(providers):
+def applications_release(value, gccs):
+    """Return the GCC release of the applications stack, or None when there is none.
+
+    ``value`` is ``gcc/X.Y.Z`` or ``gcc/latest`` and must name a configured GCC stack.
+    """
+    if value is None:
+        return None
+    match = re.fullmatch(r"gcc/(latest|\d+\.\d+\.\d+)", value) if isinstance(value, str) else None
+    if not match:
+        raise ValueError(f"applications must be gcc/X.Y.Z or gcc/latest, got {value!r}")
+    release = match.group(1)
+    if release == "latest" and gccs:
+        release = max(gccs, key=lambda x: tuple(map(int, x.split("."))))
+    if release not in gccs:
+        raise ValueError(f"applications {value} requires that GCC stack")
+    return release
+
+
+def gcc_spec(release, applications):
+    """Return the root spec of a GCC compiler; the applications GCC also builds gfortran."""
+    languages = "c,c++,fortran" if release == applications else "c,c++"
+    return f"gcc@{release} languages:={languages}"
+
+
+def language_requirements(providers, fortran=False):
     """Require every C and C++ compiler in an environment to be one of ``providers``.
 
     Spack offers every compiler installed in the store to every environment, whatever its reuse
@@ -226,33 +279,45 @@ def language_requirements(providers):
     """
     value = "[" + ", ".join(providers) + "]"
     lines = []
-    for language in ("c", "cxx"):
+    for language in ("c", "cxx", "fortran") if fortran else ("c", "cxx"):
         lines += [f"    {language}:", "      require:", f"      - any_of: {value}"]
     return lines
 
 
-def compiler_check_line(env, providers, fortran):
+def compiler_check_line(env, providers, fortran, checker):
     """Return a command that fails unless the concretized environment uses only ``providers``
-    as its C, C++, and Fortran compilers and, unless ``fortran``, no Fortran compiler at all."""
-    return (f"python3 {quote(PROJECT / 'check_compilers.py')} "
-            f"{quote(Path(env) / 'spack.lock')} {quote(','.join(providers))} {int(fortran)}")
+    as its C, C++, and Fortran compilers.
+
+    ``fortran`` is True when any package may use a Fortran compiler, False when none may, or
+    the names of the only packages that may. ``checker`` is the installed check_compilers.py.
+    """
+    allowed = ",".join(fortran) if isinstance(fortran, tuple) else str(int(fortran))
+    return (f"python3 {quote(checker)} "
+            f"{quote(Path(env) / 'spack.lock')} {quote(','.join(providers))} {allowed}")
 
 
-def manifest(specs, view, store, packages=None, providers=("gcc",)):
-    """Return the manifest of an environment outside the compiler stacks (Python, tools, GPU).
+def manifest(specs, view, store, packages=None, providers=("gcc",), roots_only=False):
+    """Return the manifest of an environment outside the compiler stacks (Python, tools, GPU,
+    OpenMC).
 
     These environments name no compiler; ``providers`` restricts the compilers Spack may use.
-    Reuse keeps a rerun on the installed packages.
+    Reuse keeps a rerun on the installed packages. With ``roots_only``, the view links only the
+    root specs, not their dependencies.
     """
     lines = ["spack:", "  specs:"] + [f"  - {x}" for x in specs]
-    lines += [f"  view: {view}", "  concretizer:", "    unify: true", "    reuse: true"]
+    if roots_only:
+        lines += ["  view:", "    default:", f"      root: {view}", "      link: roots"]
+    else:
+        lines += [f"  view: {view}"]
+    lines += ["  concretizer:", "    unify: true", "    reuse: true"]
     lines += ["  packages:"] + language_requirements(providers) + (packages or [])
     lines += ["  config:", "    install_tree:", f"      root: {store}"]
     return "\n".join(lines)
 
 
 def stack_manifest(compiler, specs, compiler_view, stack_view, store, compiler_mixing,
-                   reuse_specs, externals, blas, providers, bootstrap=None):
+                   reuse_specs, externals, blas, providers, bootstrap=None, fortran=False,
+                   exclude=()):
     lines = ["spack:", "  specs:"]
     if bootstrap:
         lines += [
@@ -295,6 +360,10 @@ def stack_manifest(compiler, specs, compiler_view, stack_view, store, compiler_m
         "    stack:",
         f"      root: {stack_view}",
         "      group: stack",
+    ]
+    if exclude:
+        lines.append("      exclude: [" + ", ".join(exclude) + "]")
+    lines += [
         "  concretizer:",
         "    unify: true",
         "    reuse:",
@@ -314,7 +383,7 @@ def stack_manifest(compiler, specs, compiler_view, stack_view, store, compiler_m
         '      require: "~llvm"',
     ]
     lines += blas
-    lines += language_requirements(providers)
+    lines += language_requirements(providers, fortran)
     for name, spec, prefix in externals:
         lines += [
             f"    {name}:",
@@ -331,8 +400,11 @@ def stack_manifest(compiler, specs, compiler_view, stack_view, store, compiler_m
     return "\n".join(lines)
 
 
-def dependency_specs(dependencies, mpi, compiler, cuda=None):
-    """Return the stack's root specs; ``cuda`` is (release, cuda_arch) for a CUDA stack."""
+def dependency_specs(dependencies, mpi, compiler, cuda=None, applications=False):
+    """Return the stack's root specs; ``cuda`` is (release, cuda_arch) for a CUDA stack.
+
+    The applications stack also has MPICH's Fortran bindings, ScaLAPACK, libROM, and OpenFOAM.
+    """
     compiled_with = f"%{compiler}"
     mpi_dep = f"^mpich@{mpi}"
     # Every dependency with CUDA support is built with it: MPICH (GPU-aware MPI), Caliper
@@ -344,7 +416,7 @@ def dependency_specs(dependencies, mpi, compiler, cuda=None):
     mpi_gpu_dep = f"{gpu_dep} ^libfabric+cuda_dlopen" if cuda else ""
     specs = [
         f"googletest@{dependencies['googletest']} {compiled_with}",
-        f"mpich@{mpi}~fortran{gpu} {compiled_with}{mpi_gpu_dep}",
+        f"mpich@{mpi}{'+' if applications else '~'}fortran{gpu} {compiled_with}{mpi_gpu_dep}",
         f"mpicpp-lite@{dependencies['mpicpp-lite']} {compiled_with} {mpi_dep}",
         f"boost@{dependencies['boost']} {compiled_with}",
         f"hdf5@{dependencies['hdf5']}+hl+mpi {compiled_with} {mpi_dep}",
@@ -361,10 +433,21 @@ def dependency_specs(dependencies, mpi, compiler, cuda=None):
         f"^metis@{dependencies['metis']} ^parmetis@{dependencies['parmetis']} "
         f"^scotch@{dependencies['scotch']}~fortran"
     )
-    return specs + [petsc]
+    specs += [petsc, f"precice@{dependencies['precice']} {compiled_with} {mpi_dep}"]
+    if applications:
+        scalapack = f"netlib-scalapack@{dependencies['netlib-scalapack']}"
+        specs += [
+            f"{scalapack} {compiled_with} {mpi_dep}",
+            (f"librom@{dependencies['librom']} {compiled_with} {mpi_dep} ^{scalapack} "
+             f"^hdf5@{dependencies['hdf5']}"),
+            # OpenFOAM's decomposition uses the stack's Scotch, which PETSc's 64-bit indices
+            # make 64-bit, so OpenFOAM uses 64-bit labels too.
+            f"openfoam-org@{dependencies['openfoam-org']}+int64 {compiled_with} {mpi_dep}",
+        ]
+    return specs
 
 
-def blas_packages(dependencies):
+def blas_packages(dependencies, applications=False):
     """Require oneMKL on x86_64, where it exists, and OpenBLAS on other targets."""
     mkl = "^[virtuals=blas,lapack] intel-oneapi-mkl"
     openblas = "^[virtuals=blas,lapack] openblas"
@@ -374,7 +457,8 @@ def blas_packages(dependencies):
         "    openblas:",
         f'      require: "@{dependencies["openblas"]}~fortran"',
     ]
-    for name in ("petsc", "hypre", "superlu-dist"):
+    names = ("petsc", "hypre", "superlu-dist")
+    for name in names + (("netlib-scalapack", "librom") if applications else ()):
         lines += [
             f"    {name}:",
             "      require:",
@@ -386,8 +470,12 @@ def blas_packages(dependencies):
 
 
 def modulefile(family, release, mpi, compiler_view, gcc_runtime_view, view, common_view,
-               common_venv, stack_venv, python, cuda=None):
-    """Return a stack modulefile; ``cuda`` is (release, cuda_arch, toolkit view) or None."""
+               common_venv, stack_venv, python, cuda=None, librom=None):
+    """Return a stack modulefile; ``cuda`` is (release, cuda_arch, toolkit view) or None.
+
+    ``librom`` is the applications stack's libROM installation, which is outside the stack view.
+    That stack's module also selects its Fortran compilers, libROM, and ScaLAPACK.
+    """
     cc, cxx = {"gcc": ("gcc", "g++"), "clang": ("clang", "clang++"),
                "oneapi": ("icx", "icpx")}[family]
     compiler_bin = (compiler_view / "compiler" / "latest" / "bin"
@@ -408,6 +496,18 @@ def modulefile(family, release, mpi, compiler_view, gcc_runtime_view, view, comm
         ]
     cuda_lines = []
     label = f"OpenSn {family} {release} / MPICH {mpi}"
+    application_lines = []
+    if librom:
+        label += " with libROM and OpenFOAM"
+        application_lines = [
+            f"setenv FC {compiler_bin}/gfortran",
+            f"setenv MPIFC {view}/bin/mpifort",
+            # OpenSnApp's ROM application finds libROM with LIBROM_DIR. libROM stays out of the
+            # stack view: CMAKE_PREFIX_PATH is searched before that hint, so a libROM in the view
+            # would hide one that a build selects with LIBROM_DIR.
+            f"setenv LIBROM_DIR {librom}",
+            f"setenv SCALAPACK_DIR {view}",
+        ]
     if cuda:
         cuda_release, arch, toolkit = cuda
         label = f"OpenSn {family} {release} / CUDA {cuda_release} (cuda_arch {arch}) / MPICH {mpi}"
@@ -461,8 +561,12 @@ def modulefile(family, release, mpi, compiler_view, gcc_runtime_view, view, comm
         f"prepend-path LD_LIBRARY_PATH {view}/lib64",
         f"prepend-path LD_LIBRARY_PATH {compiler_view}/lib",
         f"prepend-path LD_LIBRARY_PATH {compiler_view}/lib64",
+        # preCICE's libprecice.pc, which OpenFOAM adapters read with pkg-config.
+        f"prepend-path PKG_CONFIG_PATH {view}/lib/pkgconfig",
+        f"prepend-path PKG_CONFIG_PATH {view}/lib64/pkgconfig",
         *oneapi,
         *cuda_lines,
+        *application_lines,
         f"prepend-path LD_PRELOAD {gcc_runtime_view}/lib64/libstdc++.so.6",
     ])
 
@@ -470,12 +574,39 @@ def modulefile(family, release, mpi, compiler_view, gcc_runtime_view, view, comm
 def tool_modulefile(name, release, view):
     return "\n".join([
         "#%Module1.0",
-        f'module-whatis "OpenSn documentation tool {name} {release}"',
+        f'module-whatis "OpenSn development tool {name} {release}"',
         f"conflict {name}",
         f"setenv {name.upper()}_ROOT {view}",
         f"prepend-path PATH {view}/bin",
         f"prepend-path CMAKE_PREFIX_PATH {view}",
     ])
+
+
+def openfoam_modulefile(release, stack_module, label, project):
+    """Return the OpenFOAM modulefile, which applies OpenFOAM's own etc/bashrc."""
+    return "\n".join([
+        "#%Module1.0",
+        f'module-whatis "OpenFOAM Foundation {release} ({label})"',
+        "conflict openfoam-org",
+        # OpenFOAM uses the stack's MPI and compilers, and preCICE adapters use its preCICE.
+        f"prereq {stack_module}",
+        f"source-sh bash {project}/etc/bashrc",
+    ])
+
+
+def openmc_modulefile(release, view, cross_sections):
+    """Return the OpenMC modulefile. The Python API is in the shared Python environment."""
+    lines = [
+        "#%Module1.0",
+        f'module-whatis "OpenMC {release} (OpenMP) and its data"',
+        "conflict openmc",
+        f"setenv OPENMC_ROOT {view}",
+        f"prepend-path PATH {view}/bin",
+        f"prepend-path CMAKE_PREFIX_PATH {view}",
+    ]
+    if cross_sections:
+        lines.append(f"setenv OPENMC_CROSS_SECTIONS {cross_sections}")
+    return "\n".join(lines)
 
 
 def gpu_modulefile(kind, release, view):
@@ -519,7 +650,7 @@ def gpu_modulefile(kind, release, view):
     ])
 
 
-def gpu_lines(kind, release, root, envs, store, jobs, cuda=None):
+def gpu_lines(kind, release, root, envs, store, jobs, checker, cuda=None):
     """Install CUDA, ROCm, or HIP on NVIDIA in its own environment, independent of every
     compiler stack. ``cuda`` is the CUDA release that HIP on NVIDIA builds against."""
     name = kind.replace("_", "-")
@@ -548,7 +679,7 @@ def gpu_lines(kind, release, root, envs, store, jobs, cuda=None):
              manifest(specs, view, store, packages=packages, providers=providers))
     lines += [f"echo '==> Concretizing {name} {release}'",
               f'"$spack" -e {quote(env)} concretize -f',
-              compiler_check_line(env, providers, fortran=True),
+              compiler_check_line(env, providers, True, checker),
               f"echo '==> Installing {name} {release}'",
               f'"$spack" -e {quote(env)} install -j {jobs}',
               f'"$spack" -e {quote(env)} env view regenerate',
@@ -587,9 +718,31 @@ def blas_check_lines(env, view, label):
     ]
 
 
-def add_file(lines, path, content):
+def add_file(lines, path, content, executable=False):
+    if content.endswith("\n"):
+        content = content[:-1]
+    if "\nOPENSN_EOF\n" in f"\n{content}\n":
+        raise ValueError(f"{path} contains the here-document delimiter")
     lines += [f"mkdir -p {quote(Path(path).parent)}", f"cat > {quote(path)} <<'OPENSN_EOF'",
               content, "OPENSN_EOF"]
+    if executable:
+        lines.append(f"chmod 755 {quote(path)}")
+
+
+def installer_lines(installer, config):
+    """Write this project's Spack recipes, scripts, and Python requirements into the
+    installation, with the validated configuration, so that the installation needs no checkout
+    of this project, and a removed recipe does not linger."""
+    lines = [f"rm -rf -- {quote(installer)}"]
+    sources = sorted(x for x in (PROJECT / "spack").rglob("*")
+                     if x.is_file() and "__pycache__" not in x.parts)
+    for path in sources + [PROJECT / name for name in INSTALLER_FILES]:
+        add_file(lines, installer / path.relative_to(PROJECT), path.read_text(),
+                 os.access(path, os.X_OK) and path.suffix != ".py")
+    add_file(lines, installer / "config.json", json.dumps(config, indent=2, sort_keys=True))
+    # The script that installed this root, for provenance.
+    lines.append(f'cp -- "${{BASH_SOURCE[0]}}" {quote(installer / "install.sh")}')
+    return lines
 
 
 def prune_lines(root, envs, stacks, compilers):
@@ -633,12 +786,90 @@ def prune_lines(root, envs, stacks, compilers):
     ]
 
 
+def openmc_lines(config, root, envs, store, installer, python_view, common_venv, py_site):
+    """Install OpenMC in its own environment, its Python API in the shared Python environment,
+    and optionally OpenMC's nuclear data.
+
+    The system GCC builds the environment: libopenmc.so is loaded into Python under every stack
+    module's preloaded libstdc++, which must be at least as new as the one OpenMC was built with.
+    """
+    deps, jobs = config["dependencies"], config["jobs"]
+    release = deps["openmc"]
+    env = envs / f"openmc-{release}"
+    view = root / "openmc" / release / "view"
+    data = root / "openmc" / "data"
+    work = Path(config["work"])
+    constraints = quote(installer / "constraints.txt")
+    python = quote(common_venv / "bin/python")
+    specs = [f"openmc@{release}~mpi+openmp build_type=Release"]
+    packages = ["    hdf5:", f'      require: "@{deps["hdf5"]}+hl~mpi~fortran"']
+    lines = []
+    add_file(lines, env / "spack.yaml",
+             manifest(specs, view, store, packages=packages, roots_only=True))
+    src = work / "src" / f"openmc-{release}"
+    commit = OPENMC_COMMITS[release]
+    test = (f"import openmc, openmc.lib; "
+            f"assert openmc.__version__ == {release!r}, openmc.__version__")
+    lines += [
+        "system_gcc=$(/usr/bin/gcc -dumpfullversion)",
+        "sed -i \"s/^      - any_of: \\[gcc\\]$/      - any_of: [gcc@$system_gcc]/\" "
+        + quote(env / "spack.yaml"),
+        f"echo '==> Concretizing OpenMC {release}'",
+        f'"$spack" -e {quote(env)} concretize -f',
+        compiler_check_line(env, ("gcc",), False, installer / "check_compilers.py"),
+        f"echo '==> Installing OpenMC {release}'",
+        f'"$spack" -e {quote(env)} install -j {jobs}',
+        f'"$spack" -e {quote(env)} env view regenerate',
+        f"{quote(view / 'bin/openmc')} --version >/dev/null",
+        f"echo '==> Installing the OpenMC {release} Python API'",
+        f"rm -rf -- {quote(src)}",
+        f"git clone -q --depth 1 --branch v{release} "
+        f"https://github.com/openmc-dev/openmc.git {quote(src)}",
+        f"[[ $(git -C {quote(src)} rev-parse HEAD) == {commit} ]] || "
+        f"{{ echo '{src} is not {commit}' >&2; exit 1; }}",
+        f"{python} -m pip install -c {constraints} --no-cache-dir --no-build-isolation "
+        f"{quote(src)}",
+        # openmc.lib loads libopenmc.so from its own package directory.
+        f"ln -sfn {quote(view / 'lib/libopenmc.so')} "
+        f"{quote(common_venv / py_site / 'openmc/lib/libopenmc.so')}",
+        f"{python} -c {quote(test)}",
+    ]
+    cross_sections = None
+    if config.get("openmc_data"):
+        source = config["openmc_data"]
+        cross_sections = data / source["cross_sections"]
+        archive = work / "openmc-data.tar.xz"
+        lines += [
+            f"if [[ ! -f {quote(cross_sections)} ]]; then",
+            "  echo '==> Installing OpenMC nuclear data'",
+            f"  curl --fail --location --retry 3 --silent --show-error "
+            f"-o {quote(archive)} {quote(source['url'])}",
+            f"  echo {quote(source['sha256'] + '  ' + str(archive))} | sha256sum -c -",
+            f"  rm -rf -- {quote(data)}.tmp && mkdir -p {quote(data)}.tmp",
+            f"  tar -xJf {quote(archive)} -C {quote(data)}.tmp",
+            f"  rm -rf -- {quote(data)} && mv {quote(data)}.tmp {quote(data)}",
+            f"  rm -f -- {quote(archive)}",
+            "fi",
+            f"[[ -f {quote(cross_sections)} ]]",
+        ]
+        add_file(lines, data / "PROVENANCE", "\n".join([
+            f"OpenMC nuclear data from {source['url']}",
+            f"Archive sha256 {source['sha256']}, unpacked unchanged.",
+        ]))
+    add_file(lines, root / "modulefiles" / "openmc" / release,
+             openmc_modulefile(release, view, cross_sections))
+    return lines
+
+
 def generate(config):
     root = Path(config["root"])
     private = root / ".spack"
     source = private / "spack"
     store = private / "store"
     envs = private / "environments"
+    installer = private / "installer"
+    checker = installer / "check_compilers.py"
+    applications = config.get("applications")
     python_view = root / "python" / f'python-{config["python"]}'
     common_venv = root / "python" / f'common-{config["python"]}'
     clone = " ".join(["git clone --depth 1 --branch", quote(config["spack"]["ref"]),
@@ -652,6 +883,13 @@ def generate(config):
         f"exec 9>{quote(private / 'install.lock')}",
         ("flock -n 9 || { echo 'Another OpenSn toolchain install is using "
          f"{root}' >&2; exit 1; }}"),
+        # Nothing outside the installation and the work directory: no pip cache or user
+        # site-packages in the caller's home directory.
+        f"export PIP_CACHE_DIR={quote(Path(config['work']) / 'pip-cache')}",
+        "export PYTHONNOUSERSITE=1",
+    ]
+    lines += installer_lines(installer, config)
+    lines += [
         f"if [[ ! -x {quote(source / 'bin/spack')} ]]; then",
         clone,
         "fi",
@@ -663,7 +901,7 @@ def generate(config):
          f'{quote("config:build_stage:[" + str(Path(config["work"]) / "spack-stage") + "]")}'),
         f'"$spack" repo update --commit {quote(config["spack"]["packages_ref"])} builtin',
         '"$spack" repo remove opensn_toolchains >/dev/null 2>&1 || true',
-        f'"$spack" repo add {quote(PROJECT / "spack")}',
+        f'"$spack" repo add {quote(installer / "spack")}',
         "echo '==> Detecting compatible system build tools'",
         '"$spack" config --scope user remove packages:perl',
         '"$spack" config --scope user remove packages:curl',
@@ -674,7 +912,7 @@ def generate(config):
         "echo '==> Detecting system compilers in /usr/bin'",
         '"$spack" compiler find --scope user /usr/bin',
     ]
-    constraints = quote(PROJECT / "constraints.txt")
+    constraints = quote(installer / "constraints.txt")
     common_env = envs / f'python-{config["python"]}'
     common_specs = [f'python@{config["python"]}+shared~libxml2',
                     f'cmake@{config["dependencies"]["cmake"]}',
@@ -682,7 +920,7 @@ def generate(config):
     add_file(lines, common_env / "spack.yaml", manifest(common_specs, python_view, store))
     lines += [f"echo '==> Concretizing shared Python {config['python']}'",
               f'"$spack" -e {quote(common_env)} concretize -f',
-              compiler_check_line(common_env, ("gcc",), fortran=True),
+              compiler_check_line(common_env, ("gcc",), True, checker),
               f"echo '==> Installing shared Python {config['python']}'",
               f'"$spack" -e {quote(common_env)} install -j {config["jobs"]}',
               f'"$spack" -e {quote(common_env)} env view regenerate',
@@ -690,10 +928,10 @@ def generate(config):
               f"{quote(common_venv / 'bin/python')} -m pip install -c {constraints} "
               "--upgrade pip setuptools wheel",
               f"{quote(common_venv / 'bin/python')} -m pip install -c {constraints} "
-              f"-r {quote(PROJECT / 'python-requirements.txt')}"]
+              f"-r {quote(installer / 'python-requirements.txt')}"]
     if config["docs"]:
         lines.append(f"{quote(common_venv / 'bin/python')} -m pip install -c {constraints} "
-                     f"-r {quote(PROJECT / 'documentation-requirements.txt')}")
+                     f"-r {quote(installer / 'documentation-requirements.txt')}")
         common_test = (
             "import breathe, exhale, h5py, IPython, matplotlib, nbconvert, nbformat, nbsphinx, "
             "numpy, pybind11, sphinx, sphinx_design, sphinx_rtd_theme, sphinxcontrib.bibtex; "
@@ -702,9 +940,10 @@ def generate(config):
     else:
         common_test = ("import h5py, matplotlib, numpy, pybind11; "
                        "assert not h5py.get_config().mpi")
+    common_test += "; import meshio, pytest, pyvista, scipy, vtk"
     lines.append(f"{quote(common_venv / 'bin/python')} -c {quote(common_test)}")
 
-    for name in ("doxygen", "pandoc"):
+    for name in TOOLS:
         release = config["dependencies"][name]
         tool_env = envs / f"{name}-{release}"
         tool_view = root / "tools" / name / release / "view"
@@ -712,22 +951,25 @@ def generate(config):
                  manifest([f"{name}@{release}"], tool_view, store))
         lines += [f"echo '==> Concretizing {name} {release}'",
                   f'"$spack" -e {quote(tool_env)} concretize -f',
-                  compiler_check_line(tool_env, ("gcc",), fortran=True),
+                  compiler_check_line(tool_env, ("gcc",), True, checker),
                   f"echo '==> Installing {name} {release}'",
                   f'"$spack" -e {quote(tool_env)} install -j {config["jobs"]}',
                   f'"$spack" -e {quote(tool_env)} env view regenerate',
                   f"{quote(tool_view / 'bin' / name)} --version >/dev/null"]
         add_file(lines, root / "modulefiles" / name / release,
                  tool_modulefile(name, release, tool_view))
+    py_site = "lib/python" + ".".join(config["python"].split(".")[:2]) + "/site-packages"
+    lines += openmc_lines(config, root, envs, store, installer, python_view, common_venv,
+                          py_site)
     for kind in GPU_KINDS:
         if kind in config["gpu"]:
             lines += gpu_lines(kind, config["gpu"][kind], root, envs, store, config["jobs"],
-                               config["gpu"].get("cuda"))
-    py_site = "lib/python" + ".".join(config["python"].split(".")[:2]) + "/site-packages"
+                               checker, config["gpu"].get("cuda"))
     stacks, compilers = [], []
     for item in config["compilers"]:
         family, release, mpi = item["family"], item["version"], item["mpich"]
         cuda = item.get("cuda")
+        apps = family == "gcc" and not cuda and release == applications
         stack = f"cuda-{cuda}-mpich-{mpi}" if cuda else f"mpich-{mpi}"
         module = f"{family}-cuda" if cuda else family
         stacks.append(f"{family}-{release}-{stack}")
@@ -749,7 +991,7 @@ def generate(config):
             # Build against the CUDA toolkit that the cuda module and HIP on NVIDIA use.
             externals.append(("cuda", f"cuda@{cuda}", cuda_view))
         if family == "gcc":
-            compiler = f"gcc@{release} languages:=c,c++"
+            compiler = gcc_spec(release, applications)
             compiler_ref = f"gcc@{release}"
             bootstrap = None
             reuse_specs = [f"gcc@{release}", f"%gcc@{release}"]
@@ -757,8 +999,7 @@ def generate(config):
             providers = ("gcc",)
         elif family == "clang":
             targets = "x86,nvptx" if config["clang_ptx"] else "x86"
-            bootstrap = (f"gcc@{item['gcc_toolchain']} "
-                         "languages:=c,c++")
+            bootstrap = gcc_spec(item["gcc_toolchain"], applications)
             bootstrap_view = root / "compilers" / "gcc" / item["gcc_toolchain"] / "view"
             gcc_release = item["gcc_toolchain"]
             reuse_specs = [f"gcc@{gcc_release}", f"%gcc@{gcc_release}",
@@ -769,8 +1010,7 @@ def generate(config):
             compiler_mixing = False
             providers = ("gcc", "llvm")
         else:
-            bootstrap = (f"gcc@{item['gcc_toolchain']} "
-                         "languages:=c,c++")
+            bootstrap = gcc_spec(item["gcc_toolchain"], applications)
             bootstrap_view = root / "compilers" / "gcc" / item["gcc_toolchain"] / "view"
             gcc_release = item["gcc_toolchain"]
             reuse_specs = [f"gcc@{gcc_release}", f"%gcc@{gcc_release}",
@@ -781,7 +1021,7 @@ def generate(config):
             compiler_mixing = False
             providers = ("gcc", "intel-oneapi-compilers")
         specs = dependency_specs(item["dependencies"], mpi, compiler_ref,
-                                 (cuda, item["cuda_arch"]) if cuda else None)
+                                 (cuda, item["cuda_arch"]) if cuda else None, apps)
         if bootstrap_view:
             tools = [bootstrap_view / "bin" / name for name in ("gcc", "g++")]
             checks = " && ".join(f"[[ -x {quote(path)} ]]" for path in tools)
@@ -792,12 +1032,19 @@ def generate(config):
             lines += ['case "$(uname -m)" in x86_64|aarch64)',
                       f"[[ -x {quote(cuda_view / 'bin/nvcc')} ]] || {{ echo 'Missing CUDA "
                       f"view: {cuda_view}' >&2; exit 1; }}"]
-        # The CUDA stack's compiler view is the one its GCC stack maintains.
+        # The CUDA stack's compiler view is the one its GCC stack maintains. OpenFOAM's tree and
+        # libROM stay out of the stack view; their modules point at their installations.
         add_file(lines, stack_env / "spack.yaml",
                  stack_manifest(compiler, specs, None if cuda else compiler_view, view, store,
                                 compiler_mixing, reuse_specs, externals,
-                                blas_packages(item["dependencies"]), providers, bootstrap))
-        mpi_test = ("import h5py, numpy; assert not h5py.get_config().mpi; "
+                                blas_packages(item["dependencies"], apps), providers, bootstrap,
+                                fortran=apps, exclude=("openfoam-org", "librom") if apps else ()))
+        # The stack's own h5py: MPI-enabled, built against the stack's HDF5, and found before the
+        # shared environment's wheel.
+        hdf5 = item["dependencies"]["hdf5"]
+        mpi_test = ("import h5py, numpy; assert h5py.get_config().mpi; "
+                    f"assert h5py.version.hdf5_version == {hdf5!r}, h5py.version.hdf5_version; "
+                    f"assert h5py.__file__.startswith({str(stack_venv)!r}), h5py.__file__; "
                     "from mpi4py import MPI; assert MPI.COMM_WORLD.size == 2; "
                     "assert 'MPICH' in MPI.Get_library_version()")
         if cuda:
@@ -806,8 +1053,10 @@ def generate(config):
         label = f"{family} {release} / " + (f"CUDA {cuda} / " if cuda else "") + f"MPICH {mpi}"
         lines += [f"echo '==> Concretizing {label}'",
                   f'"$spack" -e {quote(stack_env)} concretize -f',
-                  # The stacks contain no Fortran.
-                  compiler_check_line(stack_env, providers, fortran=False)]
+                  # The stacks contain no Fortran, except the applications stack's MPICH
+                  # bindings, ScaLAPACK, and libROM.
+                  compiler_check_line(stack_env, providers,
+                                      APPLICATION_FORTRAN if apps else False, checker)]
         # Intel's offline installers clean up files under /tmp/$USER, including other packages'
         # Spack stages, so each one is installed while no other build is running.
         if family == "oneapi":
@@ -823,17 +1072,59 @@ def generate(config):
                   f"{quote(python_view / 'bin/python3')} -m venv {quote(stack_venv)}",
                   f"{quote(stack_venv / 'bin/python')} -m pip install -c {constraints} "
                   "--upgrade pip setuptools wheel",
+                  # mpi4py and h5py are built against this stack's MPICH and HDF5, and rebuilt on
+                  # every run, because pip would keep a build made against an earlier stack.
                   f"MPI4PY_BUILD_MPICC={quote(view / 'bin/mpicc')} "
                   f"{quote(stack_venv / 'bin/python')} -m pip install -c {constraints} "
-                  "--no-cache-dir --no-binary=mpi4py mpi4py"]
+                  "--no-cache-dir --force-reinstall --no-binary=mpi4py mpi4py",
+                  # The OpenSn console loads the stack's libhdf5 before Python starts, so an h5py
+                  # wheel's extension binds to it; the wheel's bundled HDF5 must not differ.
+                  # h5py looks only in HDF5_DIR/lib, and HDF5 2 installs to lib64 on some
+                  # systems, so the build names the directory that holds libhdf5.so.
+                  # PIP_CONSTRAINT also pins h5py's isolated build environment.
+                  "hdf5_lib=",
+                  f"for dir in {quote(view / 'lib64')} {quote(view / 'lib')}; do",
+                  '  [[ -e $dir/libhdf5.so ]] && { hdf5_lib=$dir; break; }',
+                  "done",
+                  f"[[ -n $hdf5_lib ]] || {{ echo 'No libhdf5.so in {view}' >&2; exit 1; }}",
+                  f"PIP_CONSTRAINT={constraints} HDF5_INCLUDEDIR={quote(view / 'include')} "
+                  'HDF5_LIBDIR="$hdf5_lib" HDF5_MPI=ON '
+                  f"CC={quote(view / 'bin/mpicc')} "
+                  f"{quote(stack_venv / 'bin/python')} -m pip install -c {constraints} "
+                  "--no-cache-dir --force-reinstall --no-deps --no-binary=h5py h5py"]
         add_file(lines, stack_venv / py_site / "opensn-common.pth", str(common_venv / py_site))
         lines.append(f"{quote(view / 'bin/mpiexec')} -n 2 "
                      f"{quote(stack_venv / 'bin/python')} -c {quote(mpi_test)}")
+        lines.append(f"[[ -f {quote(view / 'lib/pkgconfig/libprecice.pc')} || "
+                     f"-f {quote(view / 'lib64/pkgconfig/libprecice.pc')} ]]")
+        module_name = f"opensn/{module}/{release}"
+        librom = prefix / f"librom-{item['dependencies']['librom']}" if apps else None
         add_file(lines, root / "modulefiles" / "opensn" / module / release,
                  modulefile(family, release, mpi, compiler_view,
                             compiler_view if family == "gcc" else bootstrap_view, view, python_view,
                             common_venv, stack_venv, config["python"],
-                            (cuda, item["cuda_arch"], cuda_view) if cuda else None))
+                            (cuda, item["cuda_arch"], cuda_view) if cuda else None, librom))
+        if apps:
+            foam = item["dependencies"]["openfoam-org"]
+            project = prefix / f"openfoam-org-{foam}"
+            tools = "foamMultiRun gmshToFoam splitMeshRegions blockMesh decomposePar wmake"
+            # decomposePar needs the real Scotch decomposition, not OpenFOAM's dummy library.
+            foam_test = (f". {project}/etc/bashrc && [[ $WM_PROJECT_VERSION == {foam} ]] && "
+                         f"command -v {tools} >/dev/null && "
+                         '[[ -f $FOAM_LIBBIN/libscotchDecomp.so && '
+                         '-f $FOAM_LIBBIN/$FOAM_MPI/libptscotchDecomp.so ]]')
+            lines += [
+                f"[[ -x {quote(view / 'bin/mpifort')} ]]",
+                f'ln -sfn "$("$spack" -e {quote(stack_env)} location -i librom)" '
+                f"{quote(librom)}",
+                f"[[ -f {quote(librom / 'lib/libROM.so')} && "
+                f"-f {quote(librom / 'include/librom.h')} ]]",
+                f'ln -sfn "$("$spack" -e {quote(stack_env)} location -i openfoam-org)" '
+                f"{quote(project)}",
+                f"env -i HOME=\"$HOME\" PATH=/usr/bin:/bin bash -c {quote(foam_test)}",
+            ]
+            add_file(lines, root / "modulefiles" / "openfoam-org" / foam,
+                     openfoam_modulefile(foam, module_name, label, project))
         if cuda:
             lines += [";;",
                       f"*) echo '==> Skipping {label}: CUDA is not available for '"

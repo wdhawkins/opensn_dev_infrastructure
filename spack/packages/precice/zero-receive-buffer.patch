@@ -1,0 +1,21 @@
+diff --git a/src/m2n/PointToPointCommunication.cpp b/src/m2n/PointToPointCommunication.cpp
+index cd3392cb..835d31c3 100644
+--- a/src/m2n/PointToPointCommunication.cpp
++++ b/src/m2n/PointToPointCommunication.cpp
+@@ -630,12 +630,14 @@ void PointToPointCommunication::send(precice::span<double const> itemsToSend, in
+ 
+ void PointToPointCommunication::receive(precice::span<double> itemsToReceive, int valueDimension)
+ {
++  // A rank that has vertices but no communication partners receives nothing, so its values must
++  // still be zeroed: callers pass uninitialized buffers.
++  std::fill(itemsToReceive.begin(), itemsToReceive.end(), 0.0);
++
+   if (_mappings.empty() || itemsToReceive.empty()) {
+     return;
+   }
+ 
+-  std::fill(itemsToReceive.begin(), itemsToReceive.end(), 0.0);
+-
+   for (auto &mapping : _mappings) {
+     mapping.recvBuffer.resize(mapping.indices.size() * valueDimension);
+     mapping.request = _communication->aReceive(span<double>{mapping.recvBuffer}, mapping.remoteRank);

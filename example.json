@@ -1,43 +1,54 @@
 {
-  "root": "/opt/local",
+  "root": "/opt/local/toolchains/2026.11",
   "work": "/tmp/opensn-toolchains",
   "jobs": 64,
-  "python": "3.13.13",
-  "mpich": "5.0.2",
+  "python": "3.13.17",
+  "mpich": "4.3.2",
   "spack": {
     "url": "https://github.com/spack/spack.git",
     "ref": "v1.2.2",
-    "packages_ref": "19c15b598f462517e2d091baa65a86a53c7d36a9"
+    "packages_ref": "dcbd222a1245a48034dcad71132b28befb3b0a46"
   },
   "clang_ptx": true,
   "docs": true,
   "prune": false,
   "gpu": {"cuda": "latest", "rocm": "latest", "hip_nvidia": "latest"},
+  "applications": "gcc/latest",
+  "openmc_data": {
+    "url": "https://anl.box.com/shared/static/uhbxlrx7hvxqw27psymfbhi7bx7s6u6a.xz",
+    "sha256": "200cc6b97aa8cacc3f70ebc169bb91cf39381875fc80fb91ec5d84292da9b970",
+    "cross_sections": "endfb-viii.0-hdf5/cross_sections.xml"
+  },
   "dependencies": {
     "cmake": "3.31.12",
     "gmake": "4.4.1",
-    "doxygen": "1.17.0",
-    "pandoc": "3.7.0.2",
+    "doxygen": "1.18.0",
+    "pandoc": "3.13",
+    "coveralls": "0.6.22",
     "googletest": "1.18.0",
-    "mpicpp-lite": "2.7.1",
+    "mpicpp-lite": "3.1.0",
     "boost": "1.90.0",
-    "hdf5": "1.14.6",
-    "vtk": "9.5.1",
+    "hdf5": "2.2.0",
+    "vtk": "9.7.0",
     "caliper": "2.15.0",
-    "petsc": "3.26.0",
-    "hypre": "3.0.0",
+    "petsc": "3.26.1",
+    "hypre": "3.2.1",
     "superlu-dist": "9.2.1",
     "metis": "5.1.0",
     "parmetis": "4.0.3",
-    "scotch": "7.0.16",
+    "scotch": "7.0.18",
     "openblas": "0.3.34",
-    "intel-oneapi-mkl": "2026.1.0"
+    "intel-oneapi-mkl": "2026.2.0",
+    "precice": "3.5.0",
+    "netlib-scalapack": "2.2.3",
+    "librom": "2026.05.14",
+    "openfoam-org": "14",
+    "openmc": "0.16.0"
   },
   "compilers": [
     {"family": "gcc", "version": "latest-3"},
     {"family": "clang", "version": "latest-3", "gcc_toolchain": "latest"},
-    {"family": "oneapi", "version": "2026.1.1", "gcc_toolchain": "latest"},
-    {"family": "gcc", "version": "latest", "cuda_arch": "89",
-     "dependencies": {"hypre": "3.2.0"}}
+    {"family": "oneapi", "version": "2026.2.0", "gcc_toolchain": "latest"},
+    {"family": "gcc", "version": "latest", "cuda_arch": "89"}
   ]
 }

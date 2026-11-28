@@ -6,3 +6,16 @@ h5py
 flake8
 gcovr
 clang-format==19.1.7
+# OpenSnExamples and OpenSnApp: test drivers, reference solutions, mesh conversion, and figures.
+# Gmsh is not included: the examples ship their meshes.
+pytest
+scipy
+meshio
+pyvista
+vtk
+# OpenMC's Python API, which the installer installs from its release source, and its build tool.
+pandas
+lxml
+uncertainties
+endf
+setuptools-scm

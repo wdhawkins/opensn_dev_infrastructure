@@ -6,8 +6,14 @@ develop OpenSn. It does not require an OpenSn source checkout or installation.
 `install.py` generates a reviewable Linux installer. Spack is private: the
 generated script checks out a pinned Spack, installs shared Python, installs
 compiler-specific OpenSn dependency stacks, installs Python packages with pip,
-installs shared Doxygen and Pandoc tools, validates each `mpi4py`, and writes
-public Tcl modulefiles. It does not build or install OpenSn.
+installs shared Doxygen, Pandoc, and Coveralls tools and OpenMC, validates each
+stack's `mpi4py` and `h5py`, and writes public Tcl modulefiles. It does not build or install
+OpenSn. One GCC stack, the applications stack, also has what OpenSnApp and the
+OpenSnExamples coupling problem need: libROM, ScaLAPACK, and OpenFOAM.
+
+Everything an installation contains lives under its `root`, so several
+installations can exist side by side and users switch between them by changing
+which `root/modulefiles` they load (see Switching installations).
 
 ## Generate and run
 
@@ -19,6 +25,12 @@ bash -n /tmp/install-opensn-toolchains.sh
 less /tmp/install-opensn-toolchains.sh
 bash /tmp/install-opensn-toolchains.sh
 ```
+
+The generated script is self-contained: it writes this project's Spack recipes,
+`check_compilers.py`, the Python requirement and constraint files, and the
+validated configuration into `root/.spack/installer`, copies itself there as
+`install.sh`, and uses only those copies. Running it needs no checkout of this
+project, and a recipe removed from the project is removed from the installation.
 
 `root` controls the installation, and each compiler may override the default
 MPICH version. The installer updates Spack's builtin package repository to the
@@ -34,7 +46,9 @@ compiler, `flock`, normal build tools, network access, and writable `root` and
 `work` directories. It never invokes an OS package manager or sudo. Spack stages
 builds in `work/spack-stage` rather than the shared `/tmp/$USER/spack-stage`,
 and a lock in `root/.spack` makes a second concurrent run against the same
-`root` exit immediately instead of interleaving builds with the first. Intel's
+`root` exit immediately instead of interleaving builds with the first. pip's
+cache is `work/pip-cache`, and user site-packages are ignored, so nothing is
+written to the caller's home directory. Intel's
 offline installers clean up files under `/tmp/$USER`, including other packages'
 Spack stages, so each stack installs `intel-oneapi-compilers` (oneAPI only) and,
 on x86_64, `intel-oneapi-mkl` on their own before building the rest.
@@ -57,29 +71,55 @@ to its private configuration before detecting the remaining tools.
 
 ## Layout
 
-For `root=/opt/local`, packages live in a private hash-addressed store. Stable
-views and modules hide that store from users:
+For `root=/opt/local/toolchains/2026.11`, packages live in a private
+hash-addressed store. Stable views and modules hide that store from users
+(paths below are relative to `root`):
 
 ```text
-/opt/local/.spack/                         private Spack and package store
-/opt/local/python/python-P.Y.Z/            shared Python/CMake/GNU Make view
-/opt/local/python/common-P.Y.Z/            shared pip environment
-/opt/local/tools/TOOL/X.Y.Z/view/          shared Doxygen or Pandoc view
-/opt/local/gpu/cuda/X.Y.Z/view/            optional CUDA toolkit view
-/opt/local/gpu/rocm/X.Y.Z/view/            optional ROCm/HIP toolkit view
-/opt/local/gpu/hip-nvidia/X.Y.Z/view/      optional HIP for NVIDIA (CUDA backend)
-/opt/local/compilers/FAMILY/X.Y.Z/view/    compiler view
-/opt/local/opensn/FAMILY/FAMILY-X.Y.Z/
+.spack/                                    private Spack and package store
+.spack/installer/                          recipes, scripts, and configuration of this install
+python/python-P.Y.Z/                       shared Python/CMake/GNU Make view
+python/common-P.Y.Z/                       shared pip environment (with OpenMC's Python API)
+tools/TOOL/X.Y.Z/view/                     shared Doxygen, Pandoc, or Coveralls view
+openmc/X.Y.Z/view/                         OpenMC
+openmc/data/                               optional OpenMC nuclear data
+gpu/cuda/X.Y.Z/view/                       optional CUDA toolkit view
+gpu/rocm/X.Y.Z/view/                       optional ROCm/HIP toolkit view
+gpu/hip-nvidia/X.Y.Z/view/                 optional HIP for NVIDIA (CUDA backend)
+compilers/FAMILY/X.Y.Z/view/               compiler view
+opensn/FAMILY/FAMILY-X.Y.Z/
     mpich-M.Y.Z/view/                      MPI and OpenSn dependencies
-    mpich-M.Y.Z/venv/                      stack-specific mpi4py environment
+    mpich-M.Y.Z/venv/                      stack-specific mpi4py and h5py
+    mpich-M.Y.Z/librom-V/                  libROM (applications stack only)
+    mpich-M.Y.Z/openfoam-org-V/            OpenFOAM (applications stack only)
     cuda-C.Y.Z-mpich-M.Y.Z/view/           optional CUDA stack (GCC only)
-/opt/local/modulefiles/opensn/FAMILY/X.Y.Z public stack modulefile (gcc, clang, oneapi)
-/opt/local/modulefiles/opensn/gcc-cuda/X.Y.Z  public CUDA stack modulefile
-/opt/local/modulefiles/TOOL/X.Y.Z          public tool modulefile (doxygen, pandoc)
-/opt/local/modulefiles/cuda/X.Y.Z          public CUDA modulefile
-/opt/local/modulefiles/rocm/X.Y.Z          public ROCm modulefile
-/opt/local/modulefiles/hip-nvidia/X.Y.Z    public HIP-on-NVIDIA modulefile
+modulefiles/opensn/FAMILY/X.Y.Z            public stack modulefile (gcc, clang, oneapi)
+modulefiles/opensn/gcc-cuda/X.Y.Z          public CUDA stack modulefile
+modulefiles/TOOL/X.Y.Z                     public tool modulefile (doxygen, pandoc, coveralls)
+modulefiles/openmc/X.Y.Z                   public OpenMC modulefile
+modulefiles/openfoam-org/V                 public OpenFOAM modulefile
+modulefiles/cuda/X.Y.Z                     public CUDA modulefile
+modulefiles/rocm/X.Y.Z                     public ROCm modulefile
+modulefiles/hip-nvidia/X.Y.Z               public HIP-on-NVIDIA modulefile
 ```
+
+### Switching installations
+
+Install each new collection of stacks into a new `root`, for example
+`/opt/local/toolchains/2026.11`, and keep the old one until the new one is
+tested. Users run `module use /opt/local/modulefiles`, where
+`/opt/local/modulefiles` is a symbolic link to the current installation's
+`modulefiles`. Switching is one atomic replacement of that link:
+
+```sh
+ln -sfn /opt/local/toolchains/2026.11/modulefiles /opt/local/modulefiles.new
+mv -T /opt/local/modulefiles.new /opt/local/modulefiles
+```
+
+Moving the link back restores the previous installation. The modulefiles and
+everything they name contain absolute paths in their own `root`, so an
+installation must not be moved or renamed after it is installed. Remove an old
+installation by deleting its `root` once no user loads its modules.
 
 Each compiler and its dependency stack are separate Spack spec groups in one
 environment. The stack group explicitly depends on the compiler group, so Spack
@@ -94,7 +134,7 @@ environment. Thus LLVM can reuse prerequisites already built with its GCC
 bootstrap compiler, while a Clang dependency stack cannot reuse libraries from
 a GCC or different-Clang stack. The stacks contain no Fortran: GCC is built
 with only C and C++, LLVM is built without Flang, and the modules set no `FC`,
-`F77`, or `MPIFC`. The oneAPI compiler package always installs ifx, but no stack
+`F77`, or `MPIFC`, except in the applications stack (see Applications stack). The oneAPI compiler package always installs ifx, but no stack
 package uses it; the script checks this after concretizing each stack (see
 Compiler selection). The oneAPI module uses Intel's installed ``compiler/latest/bin`` entry
 point, while GCC and LLVM expose their drivers directly in the view's ``bin``
@@ -126,7 +166,14 @@ packages. Pip installs the packages in `python-requirements.txt` once in the
 shared environment. It also installs `documentation-requirements.txt` by
 default for Sphinx documentation and notebook tutorials. Each stack has a small
 virtual environment where pip builds `mpi4py` from source with that stack's
-`mpicc`; a `.pth` file makes the shared packages available there, and the stack
+`mpicc`, and `h5py` against that stack's HDF5 with MPI support. Both are rebuilt
+on every run, so they follow changes to the stack. The stack's own `h5py` is
+required: the OpenSn console loads the stack's `libhdf5` before Python starts, so
+the extension of an `h5py` wheel, which bundles its own HDF5, binds to the
+stack's library and fails (`ValueError: Not a datatype`) unless the two HDF5
+versions match. The script checks that each stack's `h5py` reports the stack's
+HDF5 version and MPI support. A `.pth` file makes the shared packages available
+there, and the stack
 module adds the shared environment's Jupyter data, such as nbconvert's
 templates, to `JUPYTER_PATH`. It also sets `SPHINXBUILD` to run Sphinx with the stack's
 Python, since the shared `sphinx-build` cannot import the stack's `mpi4py`. Every pip
@@ -196,7 +243,7 @@ They belong to no compiler stack:
 
 Each value is an exact release or `latest`, which `install.py` resolves to the
 newest release in the recipes at `spack.packages_ref` when it generates the
-script (CUDA 13.4.1 and ROCm/HIP 10.0.0 at the default commit). Omit a key, or
+script (CUDA 13.4.2 and ROCm/HIP 10.1.0 at the default commit). Omit a key, or
 the whole object, to skip that toolkit. `hip_nvidia` requires `cuda`. Spack installs NVIDIA's CUDA binary
 installer, so CUDA needs no compiler and is installed on x86_64 and aarch64.
 ROCm is built from source, which takes several hours because it includes AMD's
@@ -215,7 +262,7 @@ toolkit to `PATH`, `CMAKE_PREFIX_PATH`, and `LD_LIBRARY_PATH`. Load one together
 with a stack module:
 
 ```sh
-module load opensn/gcc/16.2.0 cuda/13.4.1
+module load opensn/gcc/16.2.0 cuda/13.4.2
 cmake -S . -B build-cuda -DOPENSN_WITH_CUDA=ON \
   -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH" -DOPENSN_WITH_PYTHON_MODULE=ON
 ```
@@ -256,12 +303,19 @@ loads `libcudart.so`, the driver's `libcuda.so.1`, and NVML's
 unversioned `libnvidia-ml.so`, which many NVIDIA driver installations do not
 provide.
 
+The default MPICH is 4.3.2. With MPICH 5.0.2, OpenSn's GPU-aware AAH sweeps fail
+in `transport_dsa_reflecting_residual.py` (`case_set="cycles"`,
+`use_gpus=True`) with `MPI_ERR_IN_STATUS` from `MPIDI_GPU_ipc_handle_map`: a
+cached CUDA IPC handle cannot be mapped by the receiving rank. Setting
+`MPIR_CVAR_CH4_IPC_GPU_HANDLE_CACHE=disabled` avoids it; MPICH 4.3.2 passes
+without any setting. All stacks use the same MPICH so that CPU and GPU results
+come from the same MPI.
+
 ```json
 "gpu": {"cuda": "latest"},
 "compilers": [
   {"family": "gcc", "version": "latest-3"},
-  {"family": "gcc", "version": "latest", "cuda_arch": "89",
-   "dependencies": {"hypre": "3.2.0"}}
+  {"family": "gcc", "version": "latest", "cuda_arch": "89"}
 ]
 ```
 
@@ -276,9 +330,8 @@ provide.
   release must support it as a host compiler (CUDA 13.4 supports GCC up to 16);
   Spack's CUDA conflicts reject an unsupported pair when concretizing.
 - `dependencies` in any compiler entry overrides versions for that stack only.
-  Hypre 3.1.0 and earlier conflict with CUDA 13.2 and later, so the example
-  builds this stack with Hypre 3.2.0 while the CPU stacks keep the project
-  default.
+  Hypre 3.1.0 and earlier conflict with CUDA 13.2 and later, so a CUDA stack
+  needs Hypre 3.2.0 or later; the project default is 3.2.1.
 
 The stack lives in `opensn/gcc/gcc-X.Y.Z/cuda-C.Y.Z-mpich-M.Y.Z` with its own
 `mpi4py` environment, and its module is `opensn/gcc-cuda/X.Y.Z`. The module also
@@ -318,6 +371,87 @@ Documentation packages are installed by default. Set `"docs": false` only for
 a reduced installation that does not need to build the manuals or execute the
 notebook tutorials.
 
+## Applications stack
+
+`"applications": "gcc/latest"` (or `gcc/X.Y.Z`, which must be a configured GCC
+stack) adds to that GCC stack what OpenSnApp's ROM application and the
+OpenSnExamples OpenSn/OpenFOAM coupling problem need:
+
+- libROM, whose ScaLAPACK wrapper is Fortran and which links MPI's Fortran
+  bindings. That GCC is therefore built with `languages:=c,c++,fortran`, the
+  stack's MPICH is `+fortran`, and the stack has the reference ScaLAPACK
+  (`netlib-scalapack`). libROM uses the stack's oneMKL or OpenBLAS like PETSc.
+  Only MPICH, ScaLAPACK, and libROM may use Fortran; `check_compilers.py`
+  rejects a Fortran compiler in any other package. Spack's builtin libROM recipe
+  builds an old Autotools layout, so this project's `librom` recipe replaces it.
+  The v1.0.0 tag (2021) predates the API that OpenSnApp's ROM application uses,
+  so the recipe's version is a dated commit of libROM's development branch
+  (`2026.05.14`), whose CMake project version is still 1.0.0. libROM is not
+  linked into the stack view, because CMake searches `CMAKE_PREFIX_PATH` before
+  the `LIBROM_DIR` hint, so a libROM in the view would hide the one that
+  OpenSnApp's latest-libROM workflow builds;
+  `opensn/FAMILY/FAMILY-X.Y.Z/mpich-M.Y.Z/librom-V` links to its installation.
+- OpenFOAM Foundation v14 (`openfoam-org`, with an overlay that adds releases 13
+  and 14). It uses the stack's MPICH and Scotch. PETSc's 64-bit indices make that
+  Scotch 64-bit, so OpenFOAM is built `+int64`. The builtin recipe sets
+  `SCOTCH_TYPE=none`, with which OpenFOAM 14 builds only its dummy Scotch
+  decomposition and `decomposePar` fails, so the overlay sets `SCOTCH_TYPE=system`
+  and Scotch's include and library directories. The installer checks for the real
+  `libscotchDecomp.so` and `libptscotchDecomp.so`. OpenFOAM's tree is not linked
+  into the stack view; `opensn/FAMILY/FAMILY-X.Y.Z/mpich-M.Y.Z/openfoam-org-V`
+  links to its installation.
+
+Every stack also has preCICE (3.5.0, through an overlay that drops a generated
+Fortran build dependency and patches a receive that can leave coupled data
+uninitialized), so any stack can build OpenSn with
+`-DOPENSN_WITH_PRECICE=ON`, and every stack module adds the view's `pkgconfig`
+directories to `PKG_CONFIG_PATH` for `libprecice.pc`.
+
+The applications stack's module also sets `FC` (gfortran), `MPIFC` (mpifort),
+`LIBROM_DIR` (the libROM link above), which OpenSnApp's ROM CMake reads, and
+`SCALAPACK_DIR`. The
+OpenFOAM module applies OpenFOAM's own `etc/bashrc` with `source-sh` and
+requires the stack module:
+
+```sh
+module load opensn/gcc/16.2.0 openfoam-org/14
+```
+
+Because it is the `gcc_toolchain` of the Clang and oneAPI stacks when it is the
+newest GCC, the applications GCC's gfortran is also in their bootstrap GCC; their
+stacks still contain no Fortran.
+
+## OpenMC
+
+The installer always installs OpenMC (`dependencies.openmc`, OpenMP, no MPI) in
+its own environment, for the OpenSnExamples reference solutions. It has no DAGMC
+CAD geometry: no example's tests need it, and only the Coiled Wire example's
+offline OpenMC photon reference uses it.
+
+- The `openmc` overlay adds 0.16.0 and its `libpng` dependency.
+- The system GCC builds the environment, so `libopenmc.so` runs under every stack
+  module's newer preloaded `libstdc++`.
+- pip installs OpenMC's Python API from its release tag, whose commit the script
+  checks, into the shared Python environment, so it is available with every
+  stack. `openmc.lib` loads the installed `libopenmc.so` through a link in its
+  package directory.
+- With `openmc_data`, the script downloads and checks a data archive (an
+  `https://` or `file://` URL, its sha256, and the path of `cross_sections.xml`
+  inside it) into `root/openmc/data`, and the module sets
+  `OPENMC_CROSS_SECTIONS`. `example.json` names the official ENDF/B-VIII.0 HDF5
+  library from https://openmc.org/data.
+
+```sh
+module load opensn/gcc/16.2.0 openmc/0.16.0
+```
+
+## Coveralls
+
+Coveralls' coverage reporter is a shared tool like Doxygen and Pandoc
+(`module load coveralls/0.6.22`). Its recipe installs the statically linked
+binary that Coveralls publishes for x86_64 and aarch64 Linux. The repository
+token belongs in the CI secret store, not in the installation.
+
 ## Use
 
 Users need only Environment Modules or Lmod:
@@ -325,7 +459,7 @@ Users need only Environment Modules or Lmod:
 ```sh
 module use /opt/local/modulefiles
 module load opensn/gcc/16.2.0
-module load doxygen/1.17.0 pandoc/3.7.0.2
+module load doxygen/1.18.0 pandoc/3.13
 cmake -S . -B build-gcc -DOPENSN_WITH_PYTHON_MODULE=ON \
   -DPython3_EXECUTABLE="$Python3_EXECUTABLE"
 cmake --build build-gcc -j4
@@ -352,22 +486,24 @@ activate a Python or Spack environment.
 Maintainers sometimes need to inspect or rebuild a stack by hand. Always use the
 installer's private Spack and configuration; a `spack` found on `PATH` has a
 different configuration and fails with `Unknown namespace: opensn_toolchains`.
-For `root=/opt/local`:
+For `root=/opt/local/toolchains/2026.11`:
 
 ```sh
-export SPACK_USER_CONFIG_PATH=/opt/local/.spack/config
-export SPACK_USER_CACHE_PATH=/opt/local/.spack/cache
-spack=/opt/local/.spack/spack/bin/spack
+root=/opt/local/toolchains/2026.11
+export SPACK_USER_CONFIG_PATH=$root/.spack/config
+export SPACK_USER_CACHE_PATH=$root/.spack/cache
+spack=$root/.spack/spack/bin/spack
 "$spack" --version
 ```
 
-The environments are under `/opt/local/.spack/environments`:
+The environments are under `$root/.spack/environments`:
 `FAMILY-X.Y.Z-mpich-M.Y.Z` for each stack (`gcc-X.Y.Z-cuda-C.Y.Z-mpich-M.Y.Z`
-for a CUDA stack), `python-P.Y.Z` for the shared
-Python environment, and `doxygen-X.Y.Z` and `pandoc-X.Y.Z` for the tools.
+for a CUDA stack), `python-P.Y.Z` for the shared Python environment,
+`openmc-X.Y.Z` for OpenMC, and `doxygen-X.Y.Z`, `pandoc-X.Y.Z`, and
+`coveralls-X.Y.Z` for the tools.
 
 ```sh
-env=/opt/local/.spack/environments/gcc-16.2.0-mpich-5.0.2
+env=$root/.spack/environments/gcc-16.2.0-mpich-4.3.2
 "$spack" -e "$env" find              # installed root specs
 "$spack" -e "$env" find -c           # concretized but not yet installed
 "$spack" -e "$env" install -p 1 PKG  # rebuild one package without parallel builds
@@ -417,11 +553,12 @@ next.
 
 ### Adding a new version to a recipe
 
-The installer adds this checkout's `spack` directory to Spack as the
+The generated script writes this project's `spack` directory to
+`root/.spack/installer/spack` and adds that copy to Spack as the
 `opensn_toolchains` repository, which takes precedence over the builtin one.
-Spack reads its recipes from this checkout on every command, so recipe edits
-apply immediately, and the generated script must be run with the checkout at
-the same path. Run the commands below with the private Spack described above.
+Edit the recipes in this project, then regenerate and run the script: the
+copy, not the checkout, is what Spack reads. Run the commands below with the
+private Spack described above.
 
 **A package with its own recipe here**, such as `mpicpp-lite`:
 
@@ -493,7 +630,7 @@ added version once a newer `spack.packages_ref` provides it.
 
 To make a new version the project default, also update `DEPENDENCIES` in
 `install.py`, `example.json`, and any test that names the old version (for
-example `mpicpp-lite@2.7.1` in `test_install.py`), then run the tests.
+example `mpicpp-lite@3.1.0` in `test_install.py`), then run the tests.
 
 ### Choosing the GCC toolchain for Clang and oneAPI
 
@@ -515,11 +652,12 @@ package they bring in, as well as pip, setuptools, wheel, and `mpi4py`, so every
 machine and every run installs the same versions. To update them, resolve the
 requirements in a scratch environment that uses the shared Python and one
 stack's MPI, review the differences, and replace the lock (for
-`root=/opt/local`):
+`root=/opt/local/toolchains/2026.11`). To add a package without moving the existing pins, pass
+`-c constraints.txt` to each `pip install`; omit it to update everything:
 
 ```sh
-python=/opt/local/python/python-3.13.13/bin/python3
-mpicc=/opt/local/opensn/gcc/gcc-16.2.0/mpich-5.0.2/view/bin/mpicc
+python=/opt/local/toolchains/2026.11/python/python-3.13.17/bin/python3
+mpicc=/opt/local/toolchains/2026.11/opensn/gcc/gcc-16.2.0/mpich-4.3.2/view/bin/mpicc
 "$python" -m venv /tmp/opensn-pip-lock
 /tmp/opensn-pip-lock/bin/python -m pip install --upgrade pip setuptools wheel
 /tmp/opensn-pip-lock/bin/python -m pip install \
@@ -533,7 +671,10 @@ mv constraints.new constraints.txt
 ```
 
 Then regenerate the script and run it: pip changes each installed package whose
-version differs from the lock and leaves the others in place.
+version differs from the lock and leaves the others in place. OpenMC's Python
+API is not in the lock: the script installs it from a release tag whose commit
+it checks. Its dependencies and build tool (setuptools-scm) are in
+`python-requirements.txt`, so the lock pins them.
 
 ### Removing stacks that are no longer configured
 
@@ -556,7 +697,7 @@ After every configured stack installs successfully, the script then:
    that any remaining environment under `root/.spack/environments` needs.
 
 A GCC in use as a `gcc_toolchain` is always a configured stack, so pruning never
-removes it. The Python and tool environments are not pruned. To remove a stack
+removes it. The Python, tool, and OpenMC environments are not pruned. To remove a stack
 by hand, delete the same directories, then run `"$spack" gc -b` with
 `-e ENV_DIR` for every remaining environment directory. Do not use `gc -E`:
 it protects only Spack's named environments, not this installer's directory
@@ -571,8 +712,8 @@ does not update an existing root. Update the checkout yourself, then regenerate
 and run the script:
 
 ```sh
-git -C /opt/local/.spack/spack fetch --depth 1 origin tag v1.2.3
-git -C /opt/local/.spack/spack checkout v1.2.3
+git -C /opt/local/toolchains/2026.11/.spack/spack fetch --depth 1 origin tag v1.2.3
+git -C /opt/local/toolchains/2026.11/.spack/spack checkout v1.2.3
 ```
 
 Removing `root/.spack/spack` also works: the package store, environments, and
@@ -604,28 +745,58 @@ generated. To update it:
    - `scnlib` disables two benchmark targets.
    - `adiak` and `papi` drop a generated, unconditional `fortran` build
      dependency, so Caliper builds without a Fortran compiler.
-   - `comgr` and `hipcc` drop a generated, unconditional `fortran` build
-     dependency, so ROCm builds without a Fortran compiler.
+   - `comgr` drops a generated, unconditional `fortran` build dependency, so
+     ROCm builds without a Fortran compiler.
+   - `precice` drops a generated, unconditional `fortran` build dependency and
+     applies `zero-receive-buffer.patch` to 3.5.0. Check that the patch is still
+     needed, and still applies, before moving to a newer preCICE.
+   - `vtk` replaces the builtin limit of netcdf-c to 4.9.2, which does not
+     compile against HDF5 2, with netcdf-c 4.10.0 or later when HDF5 is 2.x; with
+     HDF5 1.x the builtin limit applies. It drops the builtin directives through
+     Spack internals, like `precice`. With HDF5 2 it also passes
+     `HDF5_IS_PARALLEL`, which VTK requires and CMake 3's `FindHDF5` does not set
+     from an HDF5 2 package configuration. With OSMesa it turns off VTK 9.7's default
+     Wayland render windows, which would require Wayland.
+   - `netcdf-c` applies the library part of upstream PR 3475 to 4.10.0: its DAOS
+     check leaks the extended-attribute buffers on every open of an HDF5 file
+     with extended attributes, which fails the sanitizer runs of Exodus inputs.
+     Drop the patch once a netcdf-c release contains the fix.
+   - `openfoam-org` adds releases 13 and 14, and carries a copy of the builtin
+     recipe's `assets/bin/foamEtcFile`, which the recipe reads from the
+     directory of the package being built.
+   - `openmc` adds 0.16.0 and its `libpng` dependency.
    - `llvm-amdgpu` leaves `FLANG_RUNTIME_F128_MATH_LIB` unset instead of
      `libquadmath`, which only a GCC built with Fortran provides. AMD's Flang is
      still built, without `REAL(16)` math through libquadmath; HIP does not use it.
 
    If upstream has fixed one of these, delete that overlay. The `petsc` and
    `superlu-dist` overlays also remove an inherited unconditional `fortran`
-   build dependency through Spack internals, as do `comgr` and `hipcc`; if
+   build dependency through Spack internals, as do `comgr` and `precice`; if
    those internals change, Spack
    reports a `TypeError` from the overlay when it loads the recipe.
    `"$spack" info petsc` and `"$spack" info superlu-dist` load both overlays.
+
+   `mpicpp-lite`, `librom`, and `coveralls` are this project's own recipes, not
+   overlays: Spack has none (Coveralls, mpicpp-lite) or one that cannot build
+   the libROM that OpenSnApp needs. Check them against new upstream releases
+   (for libROM, new commits of its development branch) instead.
 4. Set the new hash in your configuration (and in `DEFAULT_PACKAGES_REF` and
    `example.json` for a project default), regenerate, and run the script.
-   Packages whose recipes changed, and everything that depends on them, are
-   rebuilt.
+   Packages whose versions, variants, or dependencies changed, and everything
+   that depends on them, are rebuilt.
+
+   The stacks reuse installed packages, so a recipe change that keeps the same
+   version and variants (for example a fix in this project's `openfoam-org`
+   overlay) does not rebuild an existing installation. Uninstall it from its
+   environment first, for example
+   `"$spack" -e .spack/environments/gcc-16.2.0-mpich-4.3.2 uninstall -y openfoam-org`,
+   and run the script again.
 
 ## Validation and limits
 
 ```sh
 python3 -m unittest discover -s . -p 'test_*.py' -v
-flake8 install.py test_install.py
+flake8 install.py test_install.py check_compilers.py spack
 ```
 
 Offline tests cover configuration, Bash syntax, stack isolation, shared Python,
