@@ -32,7 +32,11 @@ validated configuration into `root/.spack/installer`, copies itself there as
 `install.sh`, and uses only those copies. Running it needs no checkout of this
 project, and a recipe removed from the project is removed from the installation.
 
-`root` controls the installation, and each compiler may override the default
+`root` is the installation directory. It may be any absolute path without
+spaces and defaults to `/opt/local`. Choose it before installing, because an
+installation cannot be moved afterwards (see Switching installations). `work`,
+the build and download directory, defaults to `/tmp/opensn-toolchains`; put it
+on a disk with room for the builds. Each compiler may override the default
 MPICH version. The installer updates Spack's builtin package repository to the
 exact commit in `spack.packages_ref`. Generation resolves `latest-3` GCC and
 Clang entries against that same commit, rather than selecting versions absent
