@@ -137,6 +137,11 @@ class InstallerTests(unittest.TestCase):
         self.assertLess(script.index("concretize -f", script.index("Concretizing gcc 16.2.0")), mkl)
         self.assertLess(mkl, script.index("==> Installing gcc 16.2.0"))
         self.assertIn("config:build_stage:[/tmp/opensn-toolchains/spack-stage]", script)
+        # gc runs outside an environment, so the user scope must name the store.
+        self.assertIn("config --scope user add config:install_tree:root:/opt/local/.spack/store",
+                      script)
+        self.assertLess(script.index("config:install_tree:root:"),
+                        script.index("Concretizing gcc 16.2.0"))
         self.assertIn("- doxygen@1.18.0", script)
         self.assertIn("- pandoc@3.13", script)
         self.assertIn("/opt/local/tools/doxygen/1.18.0/view", script)

@@ -899,6 +899,10 @@ def generate(config):
         '"$spack" config --scope user remove config:build_stage >/dev/null 2>&1 || true',
         ('"$spack" config --scope user add '
          f'{quote("config:build_stage:[" + str(Path(config["work"]) / "spack-stage") + "]")}'),
+        # The environments name the store too. Commands outside an environment, such as gc, need
+        # it here.
+        '"$spack" config --scope user remove config:install_tree >/dev/null 2>&1 || true',
+        f'"$spack" config --scope user add {quote("config:install_tree:root:" + str(store))}',
         f'"$spack" repo update --commit {quote(config["spack"]["packages_ref"])} builtin',
         '"$spack" repo remove opensn_toolchains >/dev/null 2>&1 || true',
         f'"$spack" repo add {quote(installer / "spack")}',
