@@ -12,6 +12,13 @@ from spack.package import *
 class Papi(BuiltinPapi):
     """Build PAPI without a Fortran compiler or its Fortran bindings."""
 
+    # The builtin recipe runs autoreconf for oneAPI builds without declaring the tools it runs, so
+    # the build used whatever the system provided, and failed where automake is not installed.
+    depends_on("autoconf", type="build", when="@6.0.0: %oneapi")
+    depends_on("automake", type="build", when="@6.0.0: %oneapi")
+    depends_on("libtool", type="build", when="@6.0.0: %oneapi")
+    depends_on("m4", type="build", when="@6.0.0: %oneapi")
+
     def configure_args(self):
         # Without --disable-fortran, configure finds Spack's gfortran wrapper on PATH, and the
         # build compiles Fortran test utilities that the wrapper then refuses to compile.

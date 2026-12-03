@@ -586,6 +586,8 @@ class InstallerTests(unittest.TestCase):
                     self.assertNotIn("version(", recipe)
         papi = (install.PROJECT / "spack/packages/papi/package.py").read_text()
         self.assertIn('super().configure_args() + ["--disable-fortran"]', papi)
+        for tool in ("autoconf", "automake", "libtool", "m4"):
+            self.assertIn(f'depends_on("{tool}", type="build", when="@6.0.0: %oneapi")', papi)
 
     def test_llvm_amdgpu_overlay_drops_libquadmath(self):
         recipe = (install.PROJECT / "spack/packages/llvm-amdgpu/package.py").read_text()
