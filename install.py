@@ -23,6 +23,9 @@ DEPENDENCIES = {
     "doxygen": "1.18.0",
     "pandoc": "3.13",
     "coveralls": "0.6.22",
+    "gdb": "18.1",
+    "tmux": "3.6a",
+    "gh": "2.96.0",
     "googletest": "1.18.0",
     "mpicpp-lite": "3.1.0",
     "boost": "1.90.0",
@@ -30,6 +33,8 @@ DEPENDENCIES = {
     "vtk": "9.7.0",
     "caliper": "2.15.0",
     "petsc": "3.26.1",
+    # SLEPc's minor version must match PETSc's.
+    "slepc": "3.26.1",
     "hypre": "3.2.1",
     "superlu-dist": "9.2.1",
     "metis": "5.1.0",
@@ -46,7 +51,7 @@ DEPENDENCIES = {
     "openmc": "0.16.0",
 }
 # Shared development tools, each in its own environment.
-TOOLS = ("doxygen", "pandoc", "coveralls")
+TOOLS = ("doxygen", "pandoc", "coveralls", "gdb", "tmux", "gh")
 # Exact commit of each OpenMC release tag, whose Python API the installer installs with pip.
 OPENMC_COMMITS = {"0.16.0": "617d35a5063c57796b43428bc401e627d2011046"}
 # Packages of the applications stack that use its Fortran compiler.
@@ -166,6 +171,9 @@ def validate(config):
     result["dependencies"] = {
         name: package_version(value) for name, value in dependencies.items()
     }
+    if (result["dependencies"]["slepc"].split(".")[:2]
+            != result["dependencies"]["petsc"].split(".")[:2]):
+        raise ValueError("slepc and petsc must have the same major and minor version")
     if type(result.setdefault("clang_ptx", True)) is not bool:
         raise ValueError("clang_ptx must be a JSON boolean")
     if type(result.setdefault("docs", True)) is not bool:
@@ -408,7 +416,7 @@ def dependency_specs(dependencies, mpi, compiler, cuda=None, applications=False)
     compiled_with = f"%{compiler}"
     mpi_dep = f"^mpich@{mpi}"
     # Every dependency with CUDA support is built with it: MPICH (GPU-aware MPI), Caliper
-    # (CUPTI/NVTX services), PETSc, Hypre, and SuperLU_DIST.
+    # (CUPTI/NVTX services), PETSc, SLEPc, Hypre, and SuperLU_DIST.
     gpu = f"+cuda cuda_arch={cuda[1]}" if cuda else ""
     gpu_dep = f" ^cuda@{cuda[0]}" if cuda else ""
     # MPICH's libfabric loads the CUDA runtime, driver, and NVML when it runs, so building it does
@@ -433,7 +441,9 @@ def dependency_specs(dependencies, mpi, compiler, cuda=None, applications=False)
         f"^metis@{dependencies['metis']} ^parmetis@{dependencies['parmetis']} "
         f"^scotch@{dependencies['scotch']}~fortran"
     )
-    specs += [petsc, f"precice@{dependencies['precice']} {compiled_with} {mpi_dep}"]
+    # SLEPc, which PETSc's own build adds with --download-slepc, uses the stack's PETSc.
+    slepc = f"slepc@{dependencies['slepc']}~examples{gpu} {compiled_with}"
+    specs += [petsc, slepc, f"precice@{dependencies['precice']} {compiled_with} {mpi_dep}"]
     if applications:
         scalapack = f"netlib-scalapack@{dependencies['netlib-scalapack']}"
         specs += [
@@ -532,6 +542,7 @@ def modulefile(family, release, mpi, compiler_view, gcc_runtime_view, view, comm
         f"setenv MPICC {view}/bin/mpicc",
         f"setenv MPICXX {view}/bin/mpicxx",
         f"setenv PETSC_DIR {view}",
+        f"setenv SLEPC_DIR {view}",
         # AMD's clang++ compiles HIP code; use the stack's GCC C++ headers and libstdc++. On
         # NVIDIA, nvcc compiles HIP code and rejects this option.
         "if {![info exists ::env(HIP_PLATFORM)] || $::env(HIP_PLATFORM) ne \"nvidia\"} {",
@@ -591,6 +602,21 @@ def openfoam_modulefile(release, stack_module, label, project):
         # OpenFOAM uses the stack's MPI and compilers, and preCICE adapters use its preCICE.
         f"prereq {stack_module}",
         f"source-sh bash {project}/etc/bashrc",
+    ])
+
+
+def openfoam_lua_modulefile(release, stack_module, label, project):
+    """Return the Lmod version of the OpenFOAM modulefile.
+
+    Lmod runs Tcl modulefiles without source-sh, which only its Lua modulefiles have, as
+    source_sh. Lmod uses the .lua file when both exist. Environment Modules skips it, because it
+    does not start with #%Module.
+    """
+    return "\n".join([
+        f'whatis("OpenFOAM Foundation {release} ({label})")',
+        'conflict("openfoam-org")',
+        f'prereq("{stack_module}")',
+        f'source_sh("bash", "{project}/etc/bashrc")',
     ])
 
 
@@ -790,10 +816,17 @@ def openmc_lines(config, root, envs, store, installer, python_view, common_venv,
     """Install OpenMC in its own environment, its Python API in the shared Python environment,
     and optionally OpenMC's nuclear data.
 
-    The system GCC builds the environment: libopenmc.so is loaded into Python under every stack
-    module's preloaded libstdc++, which must be at least as new as the one OpenMC was built with.
+    The oldest configured GCC builds OpenMC, after the stacks have installed it: libopenmc.so is
+    loaded into Python under every stack module's preloaded libstdc++, which must be at least as
+    new as the one OpenMC was built with. The system GCC may be too old to build OpenMC. The
+    environment cannot require that GCC for every package, because the system GCC built the
+    installed GCC's own dependencies. OpenMC builds its C++ libraries itself, so its remaining
+    dependencies, which any GCC may build, are C libraries.
     """
     deps, jobs = config["dependencies"], config["jobs"]
+    gcc = min((x["version"] for x in config["compilers"]
+               if x["family"] == "gcc" and "cuda_arch" not in x),
+              key=lambda x: tuple(map(int, x.split("."))))
     release = deps["openmc"]
     env = envs / f"openmc-{release}"
     view = root / "openmc" / release / "view"
@@ -801,7 +834,7 @@ def openmc_lines(config, root, envs, store, installer, python_view, common_venv,
     work = Path(config["work"])
     constraints = quote(installer / "constraints.txt")
     python = quote(common_venv / "bin/python")
-    specs = [f"openmc@{release}~mpi+openmp build_type=Release"]
+    specs = [f"openmc@{release}~mpi+openmp build_type=Release %gcc@{gcc}"]
     packages = ["    hdf5:", f'      require: "@{deps["hdf5"]}+hl~mpi~fortran"']
     lines = []
     add_file(lines, env / "spack.yaml",
@@ -811,9 +844,6 @@ def openmc_lines(config, root, envs, store, installer, python_view, common_venv,
     test = (f"import openmc, openmc.lib; "
             f"assert openmc.__version__ == {release!r}, openmc.__version__")
     lines += [
-        "system_gcc=$(/usr/bin/gcc -dumpfullversion)",
-        "sed -i \"s/^      - any_of: \\[gcc\\]$/      - any_of: [gcc@$system_gcc]/\" "
-        + quote(env / "spack.yaml"),
         f"echo '==> Concretizing OpenMC {release}'",
         f'"$spack" -e {quote(env)} concretize -f',
         compiler_check_line(env, ("gcc",), False, installer / "check_compilers.py"),
@@ -832,6 +862,10 @@ def openmc_lines(config, root, envs, store, installer, python_view, common_venv,
         # openmc.lib loads libopenmc.so from its own package directory.
         f"ln -sfn {quote(view / 'lib/libopenmc.so')} "
         f"{quote(common_venv / py_site / 'openmc/lib/libopenmc.so')}",
+        # Every stack module preloads its GCC's libstdc++, which the shared Python would otherwise
+        # take from the system GCC that built it. The check preloads the one OpenMC was built
+        # with.
+        f"LD_PRELOAD={quote(root / 'compilers/gcc' / gcc / 'view/lib64/libstdc++.so.6')} "
         f"{python} -c {quote(test)}",
     ]
     cross_sections = None
@@ -851,6 +885,8 @@ def openmc_lines(config, root, envs, store, installer, python_view, common_venv,
             f"  rm -f -- {quote(archive)}",
             "fi",
             f"[[ -f {quote(cross_sections)} ]]",
+            # The archive's files are not readable by others.
+            f"chmod -R a+rX {quote(data)}",
         ]
         add_file(lines, data / "PROVENANCE", "\n".join([
             f"OpenMC nuclear data from {source['url']}",
@@ -907,12 +943,13 @@ def generate(config):
         '"$spack" repo remove opensn_toolchains >/dev/null 2>&1 || true',
         f'"$spack" repo add {quote(installer / "spack")}',
         "echo '==> Detecting compatible system build tools'",
-        '"$spack" config --scope user remove packages:perl',
-        '"$spack" config --scope user remove packages:curl',
+        *[f'"$spack" config --scope user remove packages:{x}'
+          for x in ("perl", "curl", "m4", "flex", "bison", "ninja")],
         ('"$spack" external find --scope user --tag build-tools '
          '--exclude cmake --exclude gmake --exclude python '
          '--exclude python-venv --exclude \'py-.*\' --exclude perl '
-         '--exclude curl --exclude libxcb --exclude libxcrypt'),
+         '--exclude curl --exclude libxcb --exclude libxcrypt '
+         '--exclude m4 --exclude flex --exclude bison --exclude ninja'),
         "echo '==> Detecting system compilers in /usr/bin'",
         '"$spack" compiler find --scope user /usr/bin',
     ]
@@ -951,20 +988,21 @@ def generate(config):
         release = config["dependencies"][name]
         tool_env = envs / f"{name}-{release}"
         tool_view = root / "tools" / name / release / "view"
+        # The view links only the tool, so that the tool's dependencies, such as gdb's
+        # Python, do not come first on PATH when its module is loaded.
         add_file(lines, tool_env / "spack.yaml",
-                 manifest([f"{name}@{release}"], tool_view, store))
+                 manifest([f"{name}@{release}"], tool_view, store, roots_only=True))
         lines += [f"echo '==> Concretizing {name} {release}'",
                   f'"$spack" -e {quote(tool_env)} concretize -f',
                   compiler_check_line(tool_env, ("gcc",), True, checker),
                   f"echo '==> Installing {name} {release}'",
                   f'"$spack" -e {quote(tool_env)} install -j {config["jobs"]}',
                   f'"$spack" -e {quote(tool_env)} env view regenerate',
-                  f"{quote(tool_view / 'bin' / name)} --version >/dev/null"]
+                  f"{quote(tool_view / 'bin' / name)} {'-V' if name == 'tmux' else '--version'}"
+                  " >/dev/null"]
         add_file(lines, root / "modulefiles" / name / release,
                  tool_modulefile(name, release, tool_view))
     py_site = "lib/python" + ".".join(config["python"].split(".")[:2]) + "/site-packages"
-    lines += openmc_lines(config, root, envs, store, installer, python_view, common_venv,
-                          py_site)
     for kind in GPU_KINDS:
         if kind in config["gpu"]:
             lines += gpu_lines(kind, config["gpu"][kind], root, envs, store, config["jobs"],
@@ -1129,11 +1167,16 @@ def generate(config):
             ]
             add_file(lines, root / "modulefiles" / "openfoam-org" / foam,
                      openfoam_modulefile(foam, module_name, label, project))
+            add_file(lines, root / "modulefiles" / "openfoam-org" / f"{foam}.lua",
+                     openfoam_lua_modulefile(foam, module_name, label, project))
         if cuda:
             lines += [";;",
                       f"*) echo '==> Skipping {label}: CUDA is not available for '"
                       '"$(uname -m)" ;;',
                       "esac"]
+    # OpenMC uses the compiler that a GCC stack installed.
+    lines += openmc_lines(config, root, envs, store, installer, python_view, common_venv,
+                          py_site)
     if config["prune"]:
         lines += prune_lines(root, envs, stacks, compilers)
     return "\n".join(lines) + "\n"

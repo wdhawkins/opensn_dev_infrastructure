@@ -50,6 +50,19 @@ CUDA_EXTERNAL = '      - spec: "cuda@13.4.1"\n        prefix: /opt/local/gpu/cud
 
 
 class InstallerTests(unittest.TestCase):
+    def test_deployments(self):
+        configs = sorted((install.PROJECT / "deployments").glob("*/config.json"))
+        self.assertTrue(configs)
+        for path in configs:
+            with self.subTest(machine=path.parent.name):
+                config = json.loads(path.read_text())
+                self.assertEqual(list(config["dependencies"]), list(install.DEPENDENCIES))
+                script = install.generate(install.validate(config))
+                for tool in install.TOOLS:
+                    release = config["dependencies"][tool]
+                    self.assertIn(f"==> Installing {tool} {release}", script)
+                self.assertTrue((path.parent / "STATUS.md").is_file())
+
     def test_selection(self):
         self.assertEqual(install.newest_majors(["16.1.0", "16.2.0", "15.3.0", "14.4.0"]),
                          ["16.2.0", "15.3.0", "14.4.0"])
@@ -76,6 +89,10 @@ class InstallerTests(unittest.TestCase):
         bad["mpicpp-lite"] = "2.7:3.0"
         with self.assertRaises(ValueError):
             install.validate(dict(CONFIG, dependencies=bad))
+        # SLEPc's minor version must match PETSc's.
+        mismatched = dict(copy.deepcopy(CONFIG["dependencies"]), slepc="3.25.2")
+        with self.assertRaisesRegex(ValueError, "slepc and petsc"):
+            install.validate(dict(CONFIG, dependencies=mismatched))
         compatible = copy.deepcopy(CONFIG["dependencies"])
         compatible["hdf5"] = "1.14.4-3"
         self.assertEqual(install.validate(dict(CONFIG, dependencies=compatible))["dependencies"],
@@ -94,8 +111,8 @@ class InstallerTests(unittest.TestCase):
         # The shared Python and tool environments reuse their own installations on a rerun;
         # the stacks reuse only packages built with their compilers.
         self.assertNotIn("reuse: false", script)
-        # Python, Doxygen, Pandoc, Coveralls, and OpenMC.
-        self.assertEqual(script.count("reuse: true"), 5)
+        # Python, Doxygen, Pandoc, Coveralls, gdb, tmux, gh, and OpenMC.
+        self.assertEqual(script.count("reuse: true"), 8)
         for stack in script.split("- group: compiler")[1:]:
             self.assertNotIn("reuse: true", stack.split("OPENSN_EOF")[0])
         self.assertEqual(script.count("roots: true"), 3)
@@ -161,6 +178,10 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("^hypre@3.2.1", script)
         self.assertIn("^superlu-dist@9.2.1~fortran", script)
         self.assertIn("+hypre+superlu-dist~fortran %gcc@16.2.0", script)
+        # PETSc's own build adds SLEPc with --download-slepc.
+        self.assertIn("    - slepc@3.26.1~examples %gcc@16.2.0\n", script)
+        self.assertIn("setenv SLEPC_DIR /opt/local/opensn/gcc/gcc-16.2.0/mpich-4.3.2/view\n",
+                      heredoc(script, "/opt/local/modulefiles/opensn/gcc/16.2.0"))
         self.assertIn("^scotch@7.0.18~fortran", script)
         self.assertIn("mpich@4.3.2~fortran %gcc@16.2.0", script)
         self.assertNotIn("mpich@4.3.2+fortran", script)
@@ -226,17 +247,23 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("config --scope user remove packages:perl", script)
         self.assertIn("--exclude curl", script)
         self.assertIn("config --scope user remove packages:curl", script)
+        # Older distributions' M4, Flex, and Bison fail on current grammars, such as Doxygen's, and
+        # their Ninja cannot read current LLVM build files.
+        for tool in ("m4", "flex", "bison", "ninja"):
+            self.assertIn(f"--exclude {tool}", script)
+            self.assertIn(f"config --scope user remove packages:{tool}\n", script)
         self.assertNotIn("external find --all", script)
-        self.assertEqual(script.count("env view regenerate"), 8)
+        self.assertEqual(script.count("env view regenerate"), 11)
         self.assertNotIn("externals::", script)
         # Each environment requires its C and C++ compilers and checks them after concretizing;
         # the stacks also reject any Fortran compiler.
         check = CHECK
-        self.assertEqual(script.count("concretize -f\n" + check), 8)
+        self.assertEqual(script.count("concretize -f\n" + check), 11)
         for env, providers, fortran in (
                 ("python-3.13.17", "gcc", 1), ("doxygen-1.18.0", "gcc", 1),
                 ("pandoc-3.13", "gcc", 1), ("coveralls-0.6.22", "gcc", 1),
-                ("openmc-0.16.0", "gcc", 0), ("gcc-16.2.0-mpich-4.3.2", "gcc", 0),
+                ("gdb-18.1", "gcc", 1), ("tmux-3.6a", "gcc", 1), ("gh-2.96.0", "gcc", 1),
+                ("gcc-16.2.0-mpich-4.3.2", "gcc", 0),
                 ("clang-23.1.2-mpich-4.3.2", "gcc,llvm", 0),
                 ("oneapi-2026.1.1-mpich-4.3.2", "gcc,intel-oneapi-compilers", 0)):
             with self.subTest(env=env):
@@ -256,8 +283,8 @@ class InstallerTests(unittest.TestCase):
     def test_modules(self):
         script = generate(CONFIG)
         modules = [x.split("OPENSN_EOF", 1)[0] for x in script.split("#%Module1.0\n")[1:]]
-        # Three stacks, Doxygen, Pandoc, Coveralls, and OpenMC.
-        self.assertEqual(len(modules), 7)
+        # Three stacks, Doxygen, Pandoc, Coveralls, gdb, tmux, gh, and OpenMC.
+        self.assertEqual(len(modules), 10)
         for module in modules:
             preamble = "\n".join(f"proc {x} {{args}} {{}}" for x in
                                  ["module-whatis", "conflict", "setenv", "prepend-path"])
@@ -577,7 +604,7 @@ class InstallerTests(unittest.TestCase):
 
     def test_overlays_drop_generated_fortran_dependency(self):
         for name, cls in (("comgr", "Comgr"), ("adiak", "Adiak"), ("papi", "Papi"),
-                          ("precice", "Precice")):
+                          ("precice", "Precice"), ("slepc", "Slepc")):
             with self.subTest(package=name):
                 recipe = (install.PROJECT / f"spack/packages/{name}/package.py").read_text()
                 self.assertIn(f"class {cls}(Builtin{cls}):", recipe)
@@ -743,6 +770,11 @@ class InstallerTests(unittest.TestCase):
         preamble = "\n".join(f"proc {x} {{args}} {{}}" for x in
                              ["module-whatis", "conflict", "prereq", "source-sh"])
         subprocess.run(["tclsh"], input=preamble + "\n" + foam, text=True, check=True)
+        # Lmod has source_sh only in Lua modulefiles.
+        lua = heredoc(script, "/opt/local/modulefiles/openfoam-org/14.lua")
+        self.assertIn('prereq("opensn/gcc/16.2.0")', lua)
+        self.assertIn(f'source_sh("bash", "{project}/etc/bashrc")', lua)
+        self.assertNotIn("#%Module", lua)
         # A CUDA stack on the applications GCC reuses that compiler.
         cuda = dict(self.cuda_config(), applications="gcc/16.2.0")
         manifest = heredoc(body(install.generate(install.validate(cuda))),
@@ -759,22 +791,36 @@ class InstallerTests(unittest.TestCase):
         script = generate(CONFIG)
         env = "/opt/local/.spack/environments/openmc-0.16.0"
         manifest = heredoc(script, f"{env}/spack.yaml")
-        self.assertIn("  specs:\n  - openmc@0.16.0~mpi+openmp build_type=Release\n  view:",
-                      manifest)
+        self.assertIn("  specs:\n  - openmc@0.16.0~mpi+openmp build_type=Release %gcc@16.2.0\n"
+                      "  view:", manifest)
         self.assertNotIn("dagmc", script)
         self.assertNotIn("moab", script)
         self.assertIn("      root: /opt/local/openmc/0.16.0/view\n      link: roots\n", manifest)
         self.assertIn('    hdf5:\n      require: "@2.2.0+hl~mpi~fortran"', manifest)
-        # The system GCC builds it.
-        self.assertIn('[gcc@$system_gcc]/" ' + f"{env}/spack.yaml", script)
-        self.assertLess(script.index("system_gcc=$("), script.index(f"-e {env} concretize"))
+        # The oldest GCC stack's compiler builds it, after the stacks, so every stack module's
+        # preloaded libstdc++ is at least as new as OpenMC's. The environment allows any GCC,
+        # because the system GCC built the installed GCC's dependencies.
+        for language in ("c", "cxx"):
+            self.assertIn(f"    {language}:\n      require:\n      - any_of: [gcc]\n", manifest)
+        self.assertNotIn("system_gcc", script)
         self.assertIn(f"{CHECK}{env}/spack.lock gcc 0\n", script)
-        self.assertLess(script.index("Installing OpenMC 0.16.0"), script.index("Concretizing gcc"))
+        self.assertLess(script.index("Installing gcc 16.2.0"),
+                        script.index("Installing OpenMC 0.16.0"))
+        self.assertLess(script.index("Installing oneapi 2026.1.1"),
+                        script.index("Installing OpenMC 0.16.0"))
+        older = dict(copy.deepcopy(CONFIG), compilers=[
+            {"family": "gcc", "version": "16.2.0"}, {"family": "gcc", "version": "14.4.0"}])
+        self.assertIn("build_type=Release %gcc@14.4.0\n",
+                      heredoc(generate(older), f"{env}/spack.yaml"))
         self.assertIn(f"rev-parse HEAD) == {install.OPENMC_COMMITS['0.16.0']} ]]", script)
         self.assertIn("--no-build-isolation /tmp/opensn-toolchains/src/openmc-0.16.0\n", script)
         self.assertIn("ln -sfn /opt/local/openmc/0.16.0/view/lib/libopenmc.so /opt/local/python/"
                       "common-3.13.17/lib/python3.13/site-packages/openmc/lib/libopenmc.so", script)
         self.assertIn("import openmc, openmc.lib", script)
+        # The import check preloads the libstdc++ that the stack modules preload.
+        self.assertIn("LD_PRELOAD=/opt/local/compilers/gcc/16.2.0/view/lib64/libstdc++.so.6 "
+                      "/opt/local/python/common-3.13.17/bin/python -c 'import openmc, openmc.lib",
+                      script)
         module = heredoc(script, "/opt/local/modulefiles/openmc/0.16.0")
         self.assertIn("prepend-path PATH /opt/local/openmc/0.16.0/view/bin", module)
         self.assertNotIn("OPENMC_CROSS_SECTIONS", module)
@@ -785,6 +831,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("echo 'aaaa", script)
         self.assertIn("| sha256sum -c -", script)
         xs = "/opt/local/openmc/data/endfb-viii.0-hdf5/cross_sections.xml"
+        self.assertIn("chmod -R a+rX /opt/local/openmc/data\n", script)
         self.assertIn(f"setenv OPENMC_CROSS_SECTIONS {xs}",
                       heredoc(script, "/opt/local/modulefiles/openmc/0.16.0"))
         self.assertIn(f"[[ -f {xs} ]]\n", script)
@@ -798,11 +845,26 @@ class InstallerTests(unittest.TestCase):
 
     def test_coveralls_tool(self):
         script = generate(CONFIG)
-        self.assertIn("  - coveralls@0.6.22\n  view: /opt/local/tools/coveralls/0.6.22/view",
-                      script)
+        self.assertIn("  - coveralls@0.6.22\n  view:\n    default:\n"
+                      "      root: /opt/local/tools/coveralls/0.6.22/view", script)
         self.assertIn("/opt/local/tools/coveralls/0.6.22/view/bin/coveralls --version", script)
         self.assertIn("setenv COVERALLS_ROOT /opt/local/tools/coveralls/0.6.22/view",
                       heredoc(script, "/opt/local/modulefiles/coveralls/0.6.22"))
+
+    def test_debugging_tools(self):
+        script = generate(CONFIG)
+        for name, release, check in (("gdb", "18.1", "--version"), ("tmux", "3.6a", "-V"),
+                                     ("gh", "2.96.0", "--version")):
+            with self.subTest(tool=name):
+                view = f"/opt/local/tools/{name}/{release}/view"
+                manifest = heredoc(script, f"/opt/local/.spack/environments/{name}-{release}/"
+                                   "spack.yaml")
+                self.assertIn(f"  - {name}@{release}\n", manifest)
+                # The view links only the tool, not its dependencies, such as gdb's Python.
+                self.assertIn(f"      root: {view}\n      link: roots\n", manifest)
+                self.assertIn(f"{view}/bin/{name} {check} >/dev/null", script)
+                self.assertIn(f"prepend-path PATH {view}/bin",
+                              heredoc(script, f"/opt/local/modulefiles/{name}/{release}"))
 
     def test_new_recipes(self):
         def recipe(name):

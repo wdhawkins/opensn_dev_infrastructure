@@ -6,10 +6,11 @@ develop OpenSn. It does not require an OpenSn source checkout or installation.
 `install.py` generates a reviewable Linux installer. Spack is private: the
 generated script checks out a pinned Spack, installs shared Python, installs
 compiler-specific OpenSn dependency stacks, installs Python packages with pip,
-installs shared Doxygen, Pandoc, and Coveralls tools and OpenMC, validates each
-stack's `mpi4py` and `h5py`, and writes public Tcl modulefiles. It does not build or install
-OpenSn. One GCC stack, the applications stack, also has what OpenSnApp and the
-OpenSnExamples coupling problem need: libROM, ScaLAPACK, and OpenFOAM.
+installs shared Doxygen, Pandoc, Coveralls, gdb, tmux, and GitHub CLI tools and
+OpenMC, validates each stack's `mpi4py` and `h5py`, and writes public Tcl
+modulefiles. It does not build or install OpenSn. One GCC stack, the
+applications stack, also has what OpenSnApp and the OpenSnExamples coupling
+problem need: libROM, ScaLAPACK, and OpenFOAM.
 
 Everything an installation contains lives under its `root`, so several
 installations can exist side by side and users switch between them by changing
@@ -66,12 +67,16 @@ build-tool tag are excluded from automatic detection. Perl is also excluded:
 executable-based detection cannot establish that a system Perl includes core
 modules such as `FindBin`, which OpenSSL's configuration requires. Curl is
 excluded because finding its executable does not establish that its development
-headers and library are installed, which CMake requires. Python, CMake, and GNU
-Make are managed by the shared common environment; libraries, compilers, MPI,
-and the OpenSn dependency stack remain under explicit version and ABI control.
-The installer deliberately does not use broad `external find --all` discovery.
-It also removes Perl and Curl entries that an earlier installer may have written
-to its private configuration before detecting the remaining tools.
+headers and library are installed, which CMake requires. M4, Flex, Bison, and
+Ninja are excluded because older distributions' versions fail on current
+sources: RHEL 8's Flex 2.6.1 and M4 1.4.18 cannot process Doxygen's scanner, and
+its Ninja 1.8.2 cannot read LLVM's build files. Python, CMake, and GNU Make
+are managed by the shared common environment; libraries, compilers, MPI, and the
+OpenSn dependency stack remain under explicit version and ABI control. The
+installer deliberately does not use broad `external find --all` discovery. It
+also removes Perl, Curl, M4, Flex, Bison, and Ninja entries that an earlier
+installer may have written to its private configuration before detecting the
+remaining tools.
 
 ## Layout
 
@@ -84,7 +89,7 @@ hash-addressed store. Stable views and modules hide that store from users
 .spack/installer/                          recipes, scripts, and configuration of this install
 python/python-P.Y.Z/                       shared Python/CMake/GNU Make view
 python/common-P.Y.Z/                       shared pip environment (with OpenMC's Python API)
-tools/TOOL/X.Y.Z/view/                     shared Doxygen, Pandoc, or Coveralls view
+tools/TOOL/X.Y.Z/view/                     shared Doxygen, Pandoc, Coveralls, gdb, tmux, or gh view
 openmc/X.Y.Z/view/                         OpenMC
 openmc/data/                               optional OpenMC nuclear data
 gpu/cuda/X.Y.Z/view/                       optional CUDA toolkit view
@@ -99,7 +104,7 @@ opensn/FAMILY/FAMILY-X.Y.Z/
     cuda-C.Y.Z-mpich-M.Y.Z/view/           optional CUDA stack (GCC only)
 modulefiles/opensn/FAMILY/X.Y.Z            public stack modulefile (gcc, clang, oneapi)
 modulefiles/opensn/gcc-cuda/X.Y.Z          public CUDA stack modulefile
-modulefiles/TOOL/X.Y.Z                     public tool modulefile (doxygen, pandoc, coveralls)
+modulefiles/TOOL/X.Y.Z                     public tool modulefile (doxygen, pandoc, coveralls, gdb, tmux, gh)
 modulefiles/openmc/X.Y.Z                   public OpenMC modulefile
 modulefiles/openfoam-org/V                 public OpenFOAM modulefile
 modulefiles/cuda/X.Y.Z                     public CUDA modulefile
@@ -164,7 +169,12 @@ overlays also make the builtin recipes' unconditional Fortran build dependency
 conditional on `+fortran`. Caliper's `adiak` and `papi` dependencies need no
 Fortran to build their libraries, so their overlays drop the generated,
 unconditional Fortran build dependency of the builtin recipes; PAPI is also
-configured `--disable-fortran`, without its Fortran bindings. Spack
+configured `--disable-fortran`, without its Fortran bindings. Each stack also
+has SLEPc, which OpenSn's `tools/dependencies` build adds to PETSc with
+`--download-slepc`. Its minor version must match PETSc's, and the stack module
+sets `SLEPC_DIR` with `PETSC_DIR`. SLEPc's configure takes its compilers from
+PETSc, so its overlay also drops the generated, unconditional Fortran build
+dependency. Spack
 installs no Python application
 packages. Pip installs the packages in `python-requirements.txt` once in the
 shared environment. It also installs `documentation-requirements.txt` by
@@ -292,7 +302,7 @@ it. Load `hip-nvidia` before or after the stack module.
 
 A GCC entry with `cuda_arch` adds a second stack for that GCC in which every
 OpenSn dependency with CUDA support is built with it: MPICH (GPU-aware MPI),
-Caliper (CUPTI and NVTX services), PETSc, Hypre, and SuperLU_DIST. Hypre's CUDA
+Caliper (CUPTI and NVTX services), PETSc, SLEPc, Hypre, and SuperLU_DIST. Hypre's CUDA
 build also brings in Umpire. The other dependencies have no CUDA support.
 
 Only this stack has GPU-aware MPI; the CPU stacks build MPICH with
@@ -415,7 +425,8 @@ The applications stack's module also sets `FC` (gfortran), `MPIFC` (mpifort),
 `LIBROM_DIR` (the libROM link above), which OpenSnApp's ROM CMake reads, and
 `SCALAPACK_DIR`. The
 OpenFOAM module applies OpenFOAM's own `etc/bashrc` with `source-sh` and
-requires the stack module:
+requires the stack module. Lmod has `source_sh` only in Lua modulefiles, so the
+installer also writes `openfoam-org/X.lua`, which Lmod uses instead:
 
 ```sh
 module load opensn/gcc/16.2.0 openfoam-org/14
@@ -433,8 +444,16 @@ CAD geometry: no example's tests need it, and only the Coiled Wire example's
 offline OpenMC photon reference uses it.
 
 - The `openmc` overlay adds 0.16.0 and its `libpng` dependency.
-- The system GCC builds the environment, so `libopenmc.so` runs under every stack
-  module's newer preloaded `libstdc++`.
+- The oldest configured GCC stack's compiler builds OpenMC, after the stacks, so
+  `libopenmc.so` runs under every stack module's preloaded `libstdc++`, which is
+  at least as new. The system GCC may be too old to build OpenMC (RHEL 8's GCC 8
+  lacks `std::exclusive_scan`). The spec names that compiler. The environment
+  allows any GCC, because the system GCC built the installed GCC's own
+  dependencies. OpenMC builds its C++ libraries itself, so its other
+  dependencies are C libraries. `openmc.lib` needs a stack module's preloaded
+  `libstdc++` when the system GCC that built the shared Python is older than
+  OpenMC's compiler, and the installer's import check preloads it the same way.
+  The `openmc` executable finds its `libstdc++` through its runpath.
 - pip installs OpenMC's Python API from its release tag, whose commit the script
   checks, into the shared Python environment, so it is available with every
   stack. `openmc.lib` loads the installed `libopenmc.so` through a link in its
@@ -455,6 +474,20 @@ Coveralls' coverage reporter is a shared tool like Doxygen and Pandoc
 (`module load coveralls/0.6.22`). Its recipe installs the statically linked
 binary that Coveralls publishes for x86_64 and aarch64 Linux. The repository
 token belongs in the CI secret store, not in the installation.
+
+## Debugging, terminal, and GitHub tools
+
+gdb and tmux are shared tools like Doxygen and Pandoc
+(`module load gdb/18.1 tmux/3.6a`). The gdb of an older distribution may not
+read the DWARF 5 debugging information that current GCC and Clang write by
+default, and some machines have no tmux. A tool's view links only the tool, not
+its dependencies, so loading the gdb module does not put gdb's Python on
+`PATH`.
+
+The GitHub CLI is a shared tool too (`module load gh/2.96.0`). Spack builds it
+with Go, which it installs from Go's published bootstrap binaries. Each user
+authenticates separately with `gh auth login`, which stores the token in that
+user's `~/.config/gh`, not in the installation.
 
 ## Use
 
@@ -503,8 +536,8 @@ spack=$root/.spack/spack/bin/spack
 The environments are under `$root/.spack/environments`:
 `FAMILY-X.Y.Z-mpich-M.Y.Z` for each stack (`gcc-X.Y.Z-cuda-C.Y.Z-mpich-M.Y.Z`
 for a CUDA stack), `python-P.Y.Z` for the shared Python environment,
-`openmc-X.Y.Z` for OpenMC, and `doxygen-X.Y.Z`, `pandoc-X.Y.Z`, and
-`coveralls-X.Y.Z` for the tools.
+`openmc-X.Y.Z` for OpenMC, and `doxygen-X.Y.Z`, `pandoc-X.Y.Z`,
+`coveralls-X.Y.Z`, `gdb-X.Y`, `tmux-X.Y`, and `gh-X.Y.Z` for the tools.
 
 ```sh
 env=$root/.spack/environments/gcc-16.2.0-mpich-4.3.2
@@ -515,6 +548,32 @@ env=$root/.spack/environments/gcc-16.2.0-mpich-4.3.2
 
 The generated script rewrites these manifests, so change the JSON
 configuration and regenerate the script rather than editing a `spack.yaml`.
+
+### Adding one tool to an installation
+
+A full run reuses everything already installed, but it reinstalls each stack's
+mpi4py and h5py, and it installs anything else the configuration added since
+the last run. To add only a shared tool, such as gh, add its version to the
+configuration, regenerate the script, and run the script's header and the
+tool's section:
+
+```sh
+python3 install.py --output install.sh deployments/MACHINE/config.json
+tool=gh-2.96.0
+start=$(grep -n "^mkdir -p .*/environments/$tool\$" install.sh | cut -d: -f1)
+end=$(awk -v s="$start" 'NR > s && /^OPENSN_EOF$/ && ++n == 2 {print NR; exit}' install.sh)
+{
+  sed -n '1,2p; /^exec 9>/,/^flock /p; /^export PIP_CACHE_DIR/,/^export PYTHONNOUSERSITE/p' install.sh
+  sed -n '/^export SPACK_USER_CONFIG_PATH/,/^spack=/p' install.sh
+  sed -n "${start},${end}p" install.sh
+} > install-tool.sh
+bash install-tool.sh
+```
+
+The section writes the tool's environment, concretizes and checks it, installs
+it, checks the tool runs, and writes its modulefile. It uses the installation's
+lock, so it fails if a full run is in progress. Record the partial run in the
+machine's `deployments/MACHINE/STATUS.md`.
 
 ### Changing a package version
 
@@ -751,6 +810,8 @@ generated. To update it:
      dependency, so Caliper builds without a Fortran compiler.
    - `comgr` drops a generated, unconditional `fortran` build dependency, so
      ROCm builds without a Fortran compiler.
+   - `slepc` drops a generated, unconditional `fortran` build dependency, so
+     SLEPc builds without a Fortran compiler, like PETSc.
    - `precice` drops a generated, unconditional `fortran` build dependency and
      applies `zero-receive-buffer.patch` to 3.5.0. Check that the patch is still
      needed, and still applies, before moving to a newer preCICE.
