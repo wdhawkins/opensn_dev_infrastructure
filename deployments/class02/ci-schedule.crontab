@@ -1,0 +1,27 @@
+# The CI user's whole crontab on class02. It keeps the GitHub Actions runner running and starts
+# the nightly and weekly CI runs of the Open-Sn repositories, whose workflows have no GitHub
+# schedule. Each dispatch line asks GitHub to run a workflow on main, and the runner picks the jobs
+# up.
+#
+# Install (this replaces the crontab):
+#   cp check_runner_process.sh ~/actions-runner/ && chmod +x ~/actions-runner/check_runner_process.sh
+#   mkdir -p ~/ci-schedule
+#   cp dispatch-workflow.sh ~/ci-schedule/ && chmod +x ~/ci-schedule/dispatch-workflow.sh
+#   crontab ci-schedule.crontab
+#
+# Times are US Central. The runs start at night so they do not compete with pull-request runs
+# during the day. Typical durations on class02: opensn regression (intermediate) 15 min,
+# clang-tidy 5-30 min, OpenSnApp 5 min each, opensn build matrix 2-4.5 h, opensn coverage 1.5 h,
+# OpenSnExamples full suite 1.5 h, opensn weekly long tests 25 min.
+CRON_TZ=America/Chicago
+
+# m  h  dom mon dow  command
+*/15 *  *   *   *    $HOME/actions-runner/check_runner_process.sh >> $HOME/actions-runner/output.log 2>&1
+0    0  *   *   *    $HOME/ci-schedule/dispatch-workflow.sh opensn regression.yaml test_weights=2 >> $HOME/ci-schedule/dispatch.log 2>&1
+0    0  *   *   *    $HOME/ci-schedule/dispatch-workflow.sh opensn tidy.yaml >> $HOME/ci-schedule/dispatch.log 2>&1
+15   0  *   *   *    $HOME/ci-schedule/dispatch-workflow.sh OpenSnApp nightly.yaml >> $HOME/ci-schedule/dispatch.log 2>&1
+15   0  *   *   *    $HOME/ci-schedule/dispatch-workflow.sh OpenSnApp nightly-librom-latest.yaml >> $HOME/ci-schedule/dispatch.log 2>&1
+30   0  *   *   *    $HOME/ci-schedule/dispatch-workflow.sh opensn builds.yaml >> $HOME/ci-schedule/dispatch.log 2>&1
+0    4  *   *   *    $HOME/ci-schedule/dispatch-workflow.sh opensn coverage.yaml >> $HOME/ci-schedule/dispatch.log 2>&1
+0    22 *   *   5    $HOME/ci-schedule/dispatch-workflow.sh OpenSnExamples regression.yaml >> $HOME/ci-schedule/dispatch.log 2>&1
+0    23 *   *   5    $HOME/ci-schedule/dispatch-workflow.sh opensn weekly.yaml >> $HOME/ci-schedule/dispatch.log 2>&1
