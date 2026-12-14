@@ -55,11 +55,9 @@ OpenSnApp, and OpenSnExamples; Actions read and write), stored in
 workflows. When the token expires, dispatches fail and the errors appear in
 `dispatch.log`.
 
-## Pending
-
-- Install the whole `ci-schedule.crontab` (see its header) once the workflow
-  changes that remove the GitHub schedules are merged in opensn, OpenSnApp,
-  and OpenSnExamples. Until then the crontab holds only its runner-check line.
+The whole `ci-schedule.crontab` was installed on 2026-12-13, after the
+workflow changes that remove the GitHub schedules were merged in all three
+repositories.
 
 ## Validation
 
