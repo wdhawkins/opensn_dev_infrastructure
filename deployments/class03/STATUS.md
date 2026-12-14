@@ -21,25 +21,19 @@ Blackwell GPU (`cuda_arch` 120).
 - Clang stacks 23.1.6, 22.1.8, and 21.1.8, with the GCC 16.2.0 toolchain.
 - oneAPI 2026.2.0 stack, with the GCC 16.2.0 toolchain.
 - GCC 16.2.0 CUDA 13.4.2 stack.
+- mpicpp-lite 3.1.3 and SLEPc 3.26.1 in every stack.
 - CUDA 13.4.2, ROCm 10.1.0, and HIP on NVIDIA 10.1.0.
-- OpenMC 0.16.0 with ENDF/B-VIII.0 data.
-- Tools: Doxygen 1.18.0, Pandoc 3.13, Coveralls 0.6.22, and gh 2.96.0.
+- OpenMC 0.16.0 with ENDF/B-VIII.0 data, built with the system GCC 11.5.
+- Tools: Doxygen 1.18.0, Pandoc 3.13, Coveralls 0.6.22, gdb 18.1, tmux 3.6a,
+  and gh 2.96.0.
 
-The stacks and tools other than gh were installed by the installer at commit
-e4ef40f. gh was added on 2026-12-09 by running only its section of the
-generated script (see "Adding one tool to an installation" in the main
-README).
+The installer last ran on 2026-12-13, from `config.json`, to add mpicpp-lite
+3.1.3, SLEPc, gdb, and tmux. A preview of the run first showed that it changes
+nothing else.
 
 ## Pending
 
-`config.json` lists these, but they are not installed. The next full run
-installs them:
-
-- SLEPc 3.26.1 in every stack.
-- gdb 18.1 and tmux 3.6a.
-
-A full run reinstalls each stack's mpi4py and h5py, so each stack's Python is
-briefly unusable. Run it when no CI jobs or user jobs need the stacks.
+Nothing.
 
 ## Validation
 
@@ -49,3 +43,10 @@ briefly unusable. Run it when no CI jobs or user jobs need the stacks.
   OpenSn's CMFD coarse mesh. It was not a stack problem.
 - 2026-12-09: `module load gh/2.96.0` works and `gh --version` reports
   2.96.0. The binary is static and readable by all users.
+- 2026-12-13, after the installer run: with each of the 7 CPU stacks, and with
+  CUDA 13.4.2 through `cuda/13.4.2 opensn/gcc/16.2.0` and
+  `opensn/gcc-cuda/16.2.0`, a fresh OpenSn checkout of main 2d8c9e963 with PR
+  #1301 on top builds, CMake finds mpicpp-lite 3.1.3, `opensn-unit` passes at
+  2 ranks (652 tests), a pure-absorber input at 3 ranks matches its gold
+  inflow, and `pyopensn` imports. The SLEPc eigenvalue check passes with every
+  stack (error at most 4e-15). The gdb, tmux, and gh modules load and run.

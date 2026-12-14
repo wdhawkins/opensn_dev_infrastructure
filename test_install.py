@@ -169,7 +169,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn(compiler, script)
         self.assertNotIn("opensn-develop", script)
         self.assertNotIn("opensn@", script)
-        self.assertIn("mpicpp-lite@3.1.0 %gcc@16.2.0 ^mpich@4.3.2", script)
+        self.assertIn("mpicpp-lite@3.1.3 %gcc@16.2.0 ^mpich@4.3.2", script)
         self.assertIn("precice@3.5.0 %gcc@16.2.0 ^mpich@4.3.2", script)
         self.assertNotIn("librom@", script)
         self.assertNotIn("openfoam-org@", script)
@@ -247,11 +247,18 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("config --scope user remove packages:perl", script)
         self.assertIn("--exclude curl", script)
         self.assertIn("config --scope user remove packages:curl", script)
-        # Older distributions' M4, Flex, and Bison fail on current grammars, such as Doxygen's, and
-        # their Ninja cannot read current LLVM build files.
+        # Older distributions' Ninja cannot read current LLVM build files. Their M4 and Flex fail
+        # on current grammars, such as Doxygen's, so system M4, Flex, and Bison must be at least
+        # versions known to build every package.
+        self.assertIn("--exclude ninja", script)
+        for tool, minimum in (("m4", "1.4.19"), ("flex", "2.6.4"), ("bison", "3.7.4")):
+            self.assertNotIn(f"--exclude {tool}", script)
+            self.assertIn(f"config --scope user add 'packages:{tool}:require:\"@{minimum}:\"'\n",
+                          script)
         for tool in ("m4", "flex", "bison", "ninja"):
-            self.assertIn(f"--exclude {tool}", script)
             self.assertIn(f"config --scope user remove packages:{tool}\n", script)
+        # The requirements follow detection, which would otherwise not see them.
+        self.assertLess(script.index("external find"), script.index("packages:m4:require"))
         self.assertNotIn("external find --all", script)
         self.assertEqual(script.count("env view regenerate"), 11)
         self.assertNotIn("externals::", script)
@@ -714,7 +721,8 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn("tag=", recipe)
         self.assertIn('version("2.7.1", sha256=', recipe)
         self.assertIn('version("3.1.0", sha256=', recipe)
-        self.assertEqual(install.DEPENDENCIES["mpicpp-lite"], "3.1.0")
+        self.assertIn('version("3.1.3", sha256=', recipe)
+        self.assertEqual(install.DEPENDENCIES["mpicpp-lite"], "3.1.3")
 
     def test_scnlib_overlay_disables_all_benchmarks(self):
         recipe = (install.PROJECT / "spack/packages/scnlib/package.py").read_text()
@@ -871,12 +879,16 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn("moab", script)
         self.assertIn("      root: /opt/local/openmc/0.16.0/view\n      link: roots\n", manifest)
         self.assertIn('    hdf5:\n      require: "@2.2.0+hl~mpi~fortran"', manifest)
-        # The oldest GCC stack's compiler builds it, after the stacks, so every stack module's
-        # preloaded libstdc++ is at least as new as OpenMC's. The environment allows any GCC,
-        # because the system GCC built the installed GCC's dependencies.
+        # The system GCC builds it when it is new enough. Otherwise the oldest GCC stack's
+        # compiler builds it, after the stacks. Either way every stack module's preloaded
+        # libstdc++ is at least as new as OpenMC's. The environment allows any GCC, because the
+        # system GCC built the installed GCC's dependencies.
         for language in ("c", "cxx"):
             self.assertIn(f"    {language}:\n      require:\n      - any_of: [gcc]\n", manifest)
-        self.assertNotIn("system_gcc", script)
+        self.assertIn("system_gcc=$(/usr/bin/gcc -dumpfullversion 2>/dev/null || echo 0)\n"
+                      "if (( ${system_gcc%%.*} >= 11 )); then\n"
+                      '  sed -i "s/ %gcc@16[.]2[.]0$/ %gcc@$system_gcc/" '
+                      f"{env}/spack.yaml\nfi\necho '==> Concretizing OpenMC 0.16.0'\n", script)
         self.assertIn(f"{CHECK}{env}/spack.lock gcc 0\n", script)
         self.assertLess(script.index("Installing gcc 16.2.0"),
                         script.index("Installing OpenMC 0.16.0"))

@@ -27,7 +27,7 @@ DEPENDENCIES = {
     "tmux": "3.6a",
     "gh": "2.96.0",
     "googletest": "1.18.0",
-    "mpicpp-lite": "3.1.0",
+    "mpicpp-lite": "3.1.3",
     "boost": "1.90.0",
     "hdf5": "2.2.0",
     "vtk": "9.7.0",
@@ -52,6 +52,13 @@ DEPENDENCIES = {
 }
 # Shared development tools, each in its own environment.
 TOOLS = ("doxygen", "pandoc", "coveralls", "gdb", "tmux", "gh")
+# Minimum versions of system build tools, which RHEL 9's versions meet and which build every
+# package. RHEL 8's M4 1.4.18 and Flex 2.6.1 cannot process Doxygen's scanner. Spack builds its own
+# tool when the system's is older.
+BUILD_TOOL_MINIMUMS = {"m4": "1.4.19", "flex": "2.6.4", "bison": "3.7.4"}
+# The oldest system GCC major version that builds OpenMC. GCC 8.5 lacks std::exclusive_scan, and
+# GCC 11.5 builds it.
+OPENMC_MIN_SYSTEM_GCC = 11
 # Exact commit of each OpenMC release tag, whose Python API the installer installs with pip.
 OPENMC_COMMITS = {"0.16.0": "617d35a5063c57796b43428bc401e627d2011046"}
 # For each oneAPI release, the intel/llvm release (a version of the ur-adapter-cuda recipe) whose
@@ -892,12 +899,13 @@ def openmc_lines(config, root, envs, store, installer, python_view, common_venv,
     """Install OpenMC in its own environment, its Python API in the shared Python environment,
     and optionally OpenMC's nuclear data.
 
-    The oldest configured GCC builds OpenMC, after the stacks have installed it: libopenmc.so is
-    loaded into Python under every stack module's preloaded libstdc++, which must be at least as
-    new as the one OpenMC was built with. The system GCC may be too old to build OpenMC. The
-    environment cannot require that GCC for every package, because the system GCC built the
-    installed GCC's own dependencies. OpenMC builds its C++ libraries itself, so its remaining
-    dependencies, which any GCC may build, are C libraries.
+    The system GCC builds OpenMC when its major version is at least OPENMC_MIN_SYSTEM_GCC.
+    Otherwise the oldest configured GCC builds it, after the stacks have installed it. Either way,
+    libopenmc.so is loaded into Python under every stack module's preloaded libstdc++, which must
+    be at least as new as the one OpenMC was built with. The environment cannot require the
+    stack GCC for every package, because the system GCC built the installed GCC's own
+    dependencies. OpenMC builds its C++ libraries itself, so its remaining dependencies, which any
+    GCC may build, are C libraries.
     """
     deps, jobs = config["dependencies"], config["jobs"]
     gcc = min((x["version"] for x in config["compilers"]
@@ -920,6 +928,11 @@ def openmc_lines(config, root, envs, store, installer, python_view, common_venv,
     test = (f"import openmc, openmc.lib; "
             f"assert openmc.__version__ == {release!r}, openmc.__version__")
     lines += [
+        "system_gcc=$(/usr/bin/gcc -dumpfullversion 2>/dev/null || echo 0)",
+        f"if (( ${{system_gcc%%.*}} >= {OPENMC_MIN_SYSTEM_GCC} )); then",
+        f"  sed -i \"s/ %gcc@{gcc.replace('.', '[.]')}$/ %gcc@$system_gcc/\" "
+        f"{quote(env / 'spack.yaml')}",
+        "fi",
         f"echo '==> Concretizing OpenMC {release}'",
         f'"$spack" -e {quote(env)} concretize -f',
         compiler_check_line(env, ("gcc",), False, installer / "check_compilers.py"),
@@ -939,8 +952,8 @@ def openmc_lines(config, root, envs, store, installer, python_view, common_venv,
         f"ln -sfn {quote(view / 'lib/libopenmc.so')} "
         f"{quote(common_venv / py_site / 'openmc/lib/libopenmc.so')}",
         # Every stack module preloads its GCC's libstdc++, which the shared Python would otherwise
-        # take from the system GCC that built it. The check preloads the one OpenMC was built
-        # with.
+        # take from the system GCC that built it. The check preloads the oldest stack GCC's, which
+        # is at least as new as the one OpenMC was built with.
         f"LD_PRELOAD={quote(root / 'compilers/gcc' / gcc / 'view/lib64/libstdc++.so.6')} "
         f"{python} -c {quote(test)}",
     ]
@@ -1024,8 +1037,9 @@ def generate(config):
         ('"$spack" external find --scope user --tag build-tools '
          '--exclude cmake --exclude gmake --exclude python '
          '--exclude python-venv --exclude \'py-.*\' --exclude perl '
-         '--exclude curl --exclude libxcb --exclude libxcrypt '
-         '--exclude m4 --exclude flex --exclude bison --exclude ninja'),
+         '--exclude curl --exclude libxcb --exclude libxcrypt --exclude ninja'),
+        *[f"\"$spack\" config --scope user add 'packages:{x}:require:\"@{v}:\"'"
+          for x, v in BUILD_TOOL_MINIMUMS.items()],
         "echo '==> Detecting system compilers in /usr/bin'",
         '"$spack" compiler find --scope user /usr/bin',
     ]

@@ -67,16 +67,18 @@ build-tool tag are excluded from automatic detection. Perl is also excluded:
 executable-based detection cannot establish that a system Perl includes core
 modules such as `FindBin`, which OpenSSL's configuration requires. Curl is
 excluded because finding its executable does not establish that its development
-headers and library are installed, which CMake requires. M4, Flex, Bison, and
-Ninja are excluded because older distributions' versions fail on current
-sources: RHEL 8's Flex 2.6.1 and M4 1.4.18 cannot process Doxygen's scanner, and
-its Ninja 1.8.2 cannot read LLVM's build files. Python, CMake, and GNU Make
-are managed by the shared common environment; libraries, compilers, MPI, and the
-OpenSn dependency stack remain under explicit version and ABI control. The
-installer deliberately does not use broad `external find --all` discovery. It
-also removes Perl, Curl, M4, Flex, Bison, and Ninja entries that an earlier
-installer may have written to its private configuration before detecting the
-remaining tools.
+headers and library are installed, which CMake requires. Ninja is excluded
+because older distributions' versions cannot read current build files: RHEL 8's
+Ninja 1.8.2 cannot read LLVM's. M4, Flex, and Bison are detected, but each must
+be at least the version in `BUILD_TOOL_MINIMUMS` (RHEL 9's M4 1.4.19, Flex
+2.6.4, and Bison 3.7.4, which build every package). RHEL 8's Flex 2.6.1 and M4
+1.4.18 cannot process Doxygen's scanner, so Spack builds its own tools there.
+Python, CMake, and GNU Make are managed by the shared common environment;
+libraries, compilers, MPI, and the OpenSn dependency stack remain under explicit
+version and ABI control. The installer deliberately does not use broad `external
+find --all` discovery. It also removes Perl, Curl, M4, Flex, Bison, and Ninja
+entries that an earlier installer may have written to its private configuration
+before detecting the remaining tools.
 
 ## Layout
 
@@ -490,11 +492,13 @@ CAD geometry: no example's tests need it, and only the Coiled Wire example's
 offline OpenMC photon reference uses it.
 
 - The `openmc` overlay adds 0.16.0 and its `libpng` dependency.
-- The oldest configured GCC stack's compiler builds OpenMC, after the stacks, so
-  `libopenmc.so` runs under every stack module's preloaded `libstdc++`, which is
-  at least as new. The system GCC may be too old to build OpenMC (RHEL 8's GCC 8
-  lacks `std::exclusive_scan`). The spec names that compiler. The environment
-  allows any GCC, because the system GCC built the installed GCC's own
+- The system GCC builds OpenMC when its major version is at least
+  `OPENMC_MIN_SYSTEM_GCC` (11). An older system GCC cannot build it (RHEL 8's
+  GCC 8 lacks `std::exclusive_scan`), so the oldest configured GCC stack's
+  compiler builds it instead, after the stacks. Either way, `libopenmc.so` runs
+  under every stack module's preloaded `libstdc++`, which is at least as new.
+  The spec names the compiler, which the script chooses when it runs. The
+  environment allows any GCC, because the system GCC built the installed GCC's own
   dependencies. OpenMC builds its C++ libraries itself, so its other
   dependencies are C libraries. `openmc.lib` needs a stack module's preloaded
   `libstdc++` when the system GCC that built the shared Python is older than
