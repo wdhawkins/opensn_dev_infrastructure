@@ -96,6 +96,7 @@ gpu/cuda/X.Y.Z/view/                       optional CUDA toolkit view
 gpu/rocm/X.Y.Z/view/                       optional ROCm/HIP toolkit view
 gpu/hip-nvidia/X.Y.Z/view/                 optional HIP for NVIDIA (CUDA backend)
 compilers/FAMILY/X.Y.Z/view/               compiler view
+compilers/oneapi/X.Y.Z/ur-adapter-cuda/view/  SYCL CUDA adapter (oneAPI with gpu.cuda)
 opensn/FAMILY/FAMILY-X.Y.Z/
     mpich-M.Y.Z/view/                      MPI and OpenSn dependencies
     mpich-M.Y.Z/venv/                      stack-specific mpi4py and h5py
@@ -153,7 +154,9 @@ its dependencies, so the compiler's own libraries never shadow the stack's on
 or `icpx`, have no RPATH to the compiler runtime, so the oneAPI module also sets
 what Intel's `compiler/latest/env/vars.sh` sets for it: `CMPLR_ROOT`, the
 runtime directories on `LD_LIBRARY_PATH` and `LIBRARY_PATH`, and
-`OCL_ICD_FILENAMES` for the SYCL CPU device. Clang and oneAPI environments contain an additional bootstrap group for
+`OCL_ICD_FILENAMES` for the SYCL CPU device. It also adds Intel's UMF, which the
+Unified Runtime adapters load, as `umf/latest/env/vars.sh` does (see SYCL on
+NVIDIA GPUs). Clang and oneAPI environments contain an additional bootstrap group for
 their selected GCC toolchain, which reuses the GCC that its GCC stack installed
 in the store; compiler mixing remains disabled, except that the compiler group
 may reuse that GCC's `binutils`. The system compiler built it, and Spack's LLVM
@@ -385,6 +388,49 @@ Documentation packages are installed by default. Set `"docs": false` only for
 a reduced installation that does not need to build the manuals or execute the
 notebook tutorials.
 
+## SYCL on NVIDIA GPUs
+
+Since 2025.3, oneAPI releases do not include the Unified Runtime CUDA adapter,
+which the SYCL runtime needs to use NVIDIA GPUs. With `gpu.cuda`, the script
+builds that adapter for each oneAPI stack, after the stack, in its own
+environment. The stack's `gcc_toolchain` builds it against the `gpu.cuda`
+toolkit. The `ur-adapter-cuda` recipe builds Unified Runtime from intel/llvm
+and installs only `libur_adapter_cuda.so`, in
+`compilers/oneapi/X.Y.Z/ur-adapter-cuda/view`. The oneAPI release keeps its own
+Unified Runtime loader and Unified Memory Framework (UMF). A second copy of
+either on `LD_LIBRARY_PATH` would replace them. The loader looks for an adapter
+in its own directory first, then on `LD_LIBRARY_PATH`, so the oneAPI module
+adds the adapter's `lib` directory there, together with Intel's
+`umf/latest/lib`.
+
+The adapter must come from the intel/llvm release whose loader matches the
+oneAPI release's. Both report Unified Runtime 0.12.0, but an adapter from
+another release lacks dispatch tables that the loader requests, and the SYCL
+runtime crashes. `SYCL_CUDA_ADAPTERS` in `install.py` maps each oneAPI release
+to its intel/llvm release: 2026.2.0 to v7.2.0. Intel's release notes name
+v6.3.0, which does not match 2026.2.0. A oneAPI release that is not in the map
+cannot be combined with `gpu.cuda`.
+
+After installing the adapter, the script checks that it exports every
+`urGet*ProcAddrTable` function that the oneAPI loader exports. It also fails if
+a CUDA adapter in the loader's directory, where Intel's instructions copy one,
+would hide it. On a machine with an NVIDIA GPU, it checks that `sycl-ls` lists
+a CUDA device with this adapter.
+
+```sh
+module use /opt/local/modulefiles
+module load opensn/oneapi/2026.2.0
+sycl-ls     # [cuda:gpu][cuda:0] NVIDIA CUDA BACKEND, ...
+icpx -fsycl -fsycl-targets=nvptx64-nvidia-cuda \
+  -Xsycl-target-backend --cuda-gpu-arch=sm_89 app.cpp
+```
+
+To support another oneAPI release, find the intel/llvm release whose
+`unified-runtime/source/loader/loader.map.in` lists exactly the `ur` functions
+that the release's `compiler/latest/lib/libur_loader.so.0` exports
+(`nm -D --defined-only`). Add it as a version of the recipe, and add the pair to
+`SYCL_CUDA_ADAPTERS`.
+
 ## Applications stack
 
 `"applications": "gcc/latest"` (or `gcc/X.Y.Z`, which must be a configured GCC
@@ -536,7 +582,8 @@ spack=$root/.spack/spack/bin/spack
 The environments are under `$root/.spack/environments`:
 `FAMILY-X.Y.Z-mpich-M.Y.Z` for each stack (`gcc-X.Y.Z-cuda-C.Y.Z-mpich-M.Y.Z`
 for a CUDA stack), `python-P.Y.Z` for the shared Python environment,
-`openmc-X.Y.Z` for OpenMC, and `doxygen-X.Y.Z`, `pandoc-X.Y.Z`,
+`openmc-X.Y.Z` for OpenMC, `ur-adapter-cuda-oneapi-X.Y.Z` for the SYCL CUDA
+adapter of a oneAPI stack, and `doxygen-X.Y.Z`, `pandoc-X.Y.Z`,
 `coveralls-X.Y.Z`, `gdb-X.Y`, `tmux-X.Y`, and `gh-X.Y.Z` for the tools.
 
 ```sh

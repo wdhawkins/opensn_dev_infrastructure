@@ -19,7 +19,7 @@ CONFIG = {
     "compilers": [
         {"family": "gcc", "version": "16.2.0"},
         {"family": "clang", "version": "23.1.2", "gcc_toolchain": "16.2.0"},
-        {"family": "oneapi", "version": "2026.1.1", "gcc_toolchain": "16.2.0"},
+        {"family": "oneapi", "version": "2026.2.0", "gcc_toolchain": "16.2.0"},
     ],
 }
 
@@ -202,7 +202,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("/opt/local/compilers/gcc/16.2.0/view", script)
         self.assertIn("llvm@23.1.2+clang+lld+lldb~flang", script)
         self.assertIn("%llvm@23.1.2", script)
-        self.assertIn("%intel-oneapi-compilers@2026.1.1", script)
+        self.assertIn("%intel-oneapi-compilers@2026.2.0", script)
         self.assertEqual(script.count("- group: bootstrap"), 2)
         self.assertEqual(script.count("needs: [bootstrap]"), 2)
         # The stacks' only externals are the shared Python, CMake, and GNU Make.
@@ -265,7 +265,7 @@ class InstallerTests(unittest.TestCase):
                 ("gdb-18.1", "gcc", 1), ("tmux-3.6a", "gcc", 1), ("gh-2.96.0", "gcc", 1),
                 ("gcc-16.2.0-mpich-4.3.2", "gcc", 0),
                 ("clang-23.1.2-mpich-4.3.2", "gcc,llvm", 0),
-                ("oneapi-2026.1.1-mpich-4.3.2", "gcc,intel-oneapi-compilers", 0)):
+                ("oneapi-2026.2.0-mpich-4.3.2", "gcc,intel-oneapi-compilers", 0)):
             with self.subTest(env=env):
                 self.assertIn(f"{check}/opt/local/.spack/environments/{env}/spack.lock "
                               f"{providers} {fortran}\n", script)
@@ -275,7 +275,7 @@ class InstallerTests(unittest.TestCase):
                                   f"      - any_of: [{providers.replace(',', ', ')}]\n",
                                   manifest)
         self.assertNotIn("+cuda", script)
-        for family, release in (("gcc", "16.2.0"), ("clang", "23.1.2"), ("oneapi", "2026.1.1")):
+        for family, release in (("gcc", "16.2.0"), ("clang", "23.1.2"), ("oneapi", "2026.2.0")):
             self.assertIn(f"cat > /opt/local/modulefiles/opensn/{family}/{release} <<", script)
         self.assertIn("cat > /opt/local/modulefiles/doxygen/1.18.0 <<", script)
         self.assertNotIn("/opt/local/modules/", script)
@@ -322,7 +322,7 @@ class InstallerTests(unittest.TestCase):
         oneapi = next(module for module in stack_modules if "OpenSn oneapi" in module)
         self.assertIn("/compiler/latest/bin/icx", oneapi)
         self.assertIn("/compiler/latest/bin/icpx", oneapi)
-        root = "/opt/local/compilers/oneapi/2026.1.1/view/compiler/latest"
+        root = "/opt/local/compilers/oneapi/2026.2.0/view/compiler/latest"
         self.assertIn(f"setenv CMPLR_ROOT {root}", oneapi)
         self.assertIn(f"prepend-path LD_LIBRARY_PATH {root}/lib", oneapi)
         self.assertIn(f"prepend-path OCL_ICD_FILENAMES {root}/lib/libintelocl.so", oneapi)
@@ -370,7 +370,7 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn("gc -y", script)
         script = generate(dict(copy.deepcopy(CONFIG), prune=True))
         self.assertIn("keep_stacks=' gcc-16.2.0-mpich-4.3.2 clang-23.1.2-mpich-4.3.2 "
-                      "oneapi-2026.1.1-mpich-4.3.2 '", script)
+                      "oneapi-2026.2.0-mpich-4.3.2 '", script)
         self.assertLess(script.rindex("install -j"), script.index("Pruning stacks"))
         with self.assertRaises(ValueError):
             install.validate(dict(copy.deepcopy(CONFIG), prune="yes"))
@@ -523,6 +523,80 @@ class InstallerTests(unittest.TestCase):
                                              gpu={"cuda": "13.4.1", "hip_nvidia": "latest"}))
         latest.assert_called_once_with("rocm", install.DEFAULT_PACKAGES_REF)
         self.assertEqual(resolved["gpu"]["hip_nvidia"], "10.0.0")
+
+    def test_sycl_cuda_adapter(self):
+        env = "/opt/local/.spack/environments/ur-adapter-cuda-oneapi-2026.2.0"
+        view = "/opt/local/compilers/oneapi/2026.2.0/ur-adapter-cuda/view"
+        runtime = "/opt/local/compilers/oneapi/2026.2.0/view/compiler/latest"
+        umf = ("prepend-path LD_LIBRARY_PATH "
+               "/opt/local/compilers/oneapi/2026.2.0/view/umf/latest/lib")
+        oneapi_module = "/opt/local/modulefiles/opensn/oneapi/2026.2.0"
+        # Without gpu.cuda there is no adapter, but the oneAPI module still adds Intel's UMF.
+        script = generate(CONFIG)
+        self.assertNotIn("ur-adapter-cuda", script)
+        self.assertIn(umf, heredoc(script, oneapi_module))
+        script = generate(dict(copy.deepcopy(CONFIG), gpu={"cuda": "13.4.1"}))
+        manifest = heredoc(script, f"{env}/spack.yaml")
+        # The oneAPI stack's GCC toolchain builds it against the configured CUDA toolkit.
+        self.assertIn("  specs:\n  - ur-adapter-cuda@7.2.0 %gcc@16.2.0\n", manifest)
+        self.assertIn(f"      root: {view}\n      link: roots\n", manifest)
+        self.assertIn("    cuda:\n      buildable: false\n      externals:\n" + CUDA_EXTERNAL,
+                      manifest)
+        self.assertIn(f"{CHECK}{env}/spack.lock gcc 0\n", script)
+        installing = script.index("Installing the SYCL CUDA adapter 7.2.0 for oneAPI 2026.2.0")
+        self.assertLess(script.index("Installing cuda 13.4.1"), installing)
+        self.assertLess(script.index("Installing oneapi 2026.2.0"), installing)
+        self.assertLess(installing, script.index(f"cat > {oneapi_module} <<"))
+        self.assertIn(f"loader_tables=$(ur_tables {runtime}/lib/libur_loader.so.0)\n", script)
+        self.assertIn(f"adapter_tables=$(ur_tables {view}/lib/libur_adapter_cuda.so.0)\n", script)
+        # sycl-ls loads this adapter, whatever else the loader would find.
+        self.assertIn(f"ONEAPI_DEVICE_SELECTOR='cuda:*' UR_ADAPTERS_FORCE_LOAD={view}/lib/"
+                      f"libur_adapter_cuda.so.0 {runtime}/bin/sycl-ls)", script)
+        module = heredoc(script, oneapi_module)
+        self.assertIn(f"prepend-path LD_LIBRARY_PATH {view}/lib\n", module)
+        self.assertIn(umf, module)
+        self.assertNotIn(view, heredoc(script, "/opt/local/modulefiles/opensn/gcc/16.2.0"))
+        # The checks fail when the adapter lacks a dispatch table that the loader requests, as
+        # an adapter from another intel/llvm release does, and when an adapter in the loader's
+        # directory would hide this one.
+        start = script.index("ur_tables() {")
+        check = script[start:script.index("\nif nvidia-smi", start)]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "nm").write_text('#!/bin/sh\ncat "$3"\n')
+            (tmp / "nm").chmod(0o755)
+            check = check.replace(runtime, str(tmp / "runtime")).replace(view, str(tmp / "view"))
+            loader = tmp / "runtime/lib/libur_loader.so.0"
+            adapter = tmp / "view/lib/libur_adapter_cuda.so.0"
+            shadow = tmp / "runtime/lib/libur_adapter_cuda.so.0"
+            for path in (loader, adapter):
+                path.parent.mkdir(parents=True, exist_ok=True)
+            loader.write_text("1 T urGetQueueProcAddrTable@@LIBUR_LOADER_0.12\n"
+                              "2 T urGetQueueExpProcAddrTable@@LIBUR_LOADER_0.12\n"
+                              "3 T urQueueCreate@@LIBUR_LOADER_0.12\n")
+            run_env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}")
+            complete = ["urGetQueueProcAddrTable", "urGetQueueExpProcAddrTable"]
+            for tables, hidden, error in ((complete[:1], False, "urGetQueueExpProcAddrTable"),
+                                          (complete, True, "Remove the CUDA adapter"),
+                                          (complete, False, None)):
+                with self.subTest(tables=tables, hidden=hidden):
+                    adapter.write_text("".join(f"1 T {x}\n" for x in tables))
+                    if hidden:
+                        shadow.write_text("")
+                    else:
+                        shadow.unlink(missing_ok=True)
+                    result = subprocess.run(["bash", "-c", "set -euo pipefail\n" + check],
+                                            env=run_env, text=True, capture_output=True)
+                    self.assertEqual(result.returncode == 0, error is None, result.stderr)
+                    if error:
+                        self.assertIn(error, result.stderr)
+        # oneAPI releases without a known adapter are accepted only without gpu.cuda.
+        compilers = [{"family": "gcc", "version": "16.2.0"},
+                     {"family": "oneapi", "version": "2026.1.1", "gcc_toolchain": "16.2.0"}]
+        install.validate(dict(copy.deepcopy(CONFIG), compilers=compilers))
+        with self.assertRaisesRegex(ValueError, "SYCL CUDA adapter"):
+            install.validate(dict(copy.deepcopy(CONFIG), compilers=compilers,
+                                  gpu={"cuda": "13.4.1"}))
 
     def test_prune_cuda_stack_keeps_gcc_compiler(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -806,7 +880,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn(f"{CHECK}{env}/spack.lock gcc 0\n", script)
         self.assertLess(script.index("Installing gcc 16.2.0"),
                         script.index("Installing OpenMC 0.16.0"))
-        self.assertLess(script.index("Installing oneapi 2026.1.1"),
+        self.assertLess(script.index("Installing oneapi 2026.2.0"),
                         script.index("Installing OpenMC 0.16.0"))
         older = dict(copy.deepcopy(CONFIG), compilers=[
             {"family": "gcc", "version": "16.2.0"}, {"family": "gcc", "version": "14.4.0"}])
@@ -897,6 +971,14 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("+\t    nullfree(xlist);", fix)
         self.assertTrue(os.access(install.PROJECT / "spack/packages/openfoam-org/assets/bin/"
                                   "foamEtcFile", os.X_OK))
+        adapter = recipe("ur-adapter-cuda")
+        for release in install.SYCL_CUDA_ADAPTERS.values():
+            self.assertIn(f'version("{release}", tag="v{release}", commit=', adapter)
+        self.assertIn('build_targets = ["ur_adapter_cuda"]', adapter)
+        self.assertIn('self.define("UR_USE_EXTERNAL_UMF", False)', adapter)
+        # Only the adapter: a loader or UMF in its view would replace oneAPI's.
+        self.assertIn('"libur_adapter_cuda.so*"', adapter)
+        self.assertNotIn("libumf", adapter)
 
 
 if __name__ == "__main__":

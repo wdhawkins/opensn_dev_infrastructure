@@ -54,6 +54,10 @@ DEPENDENCIES = {
 TOOLS = ("doxygen", "pandoc", "coveralls", "gdb", "tmux", "gh")
 # Exact commit of each OpenMC release tag, whose Python API the installer installs with pip.
 OPENMC_COMMITS = {"0.16.0": "617d35a5063c57796b43428bc401e627d2011046"}
+# For each oneAPI release, the intel/llvm release (a version of the ur-adapter-cuda recipe) whose
+# Unified Runtime loader matches the oneAPI release's. oneAPI ships no CUDA adapter, so with
+# gpu.cuda each oneAPI stack builds this one. Intel's release notes name an older release.
+SYCL_CUDA_ADAPTERS = {"2026.2.0": "7.2.0"}
 # Packages of the applications stack that use its Fortran compiler.
 APPLICATION_FORTRAN = ("mpich", "netlib-scalapack", "librom")
 # Files of this project that the generated script copies into the installation.
@@ -217,6 +221,9 @@ def validate(config):
         item["mpich"] = version(item.get("mpich", result["mpich"]))
         if family != "gcc" and item.get("gcc_toolchain") not in known_gcc:
             raise ValueError(f"{family}/{release} requires a listed gcc_toolchain")
+        if family == "oneapi" and "cuda" in gpu and release not in SYCL_CUDA_ADAPTERS:
+            raise ValueError(f"oneapi/{release} with gpu.cuda needs a SYCL CUDA adapter, which "
+                             "is known only for oneAPI " + ", ".join(SYCL_CUDA_ADAPTERS))
         if cuda:
             # The CUDA stack reuses the compiler and compiler view of the GCC stack.
             if family != "gcc" or release not in known_gcc:
@@ -480,11 +487,12 @@ def blas_packages(dependencies, applications=False):
 
 
 def modulefile(family, release, mpi, compiler_view, gcc_runtime_view, view, common_view,
-               common_venv, stack_venv, python, cuda=None, librom=None):
+               common_venv, stack_venv, python, cuda=None, librom=None, sycl_cuda=None):
     """Return a stack modulefile; ``cuda`` is (release, cuda_arch, toolkit view) or None.
 
     ``librom`` is the applications stack's libROM installation, which is outside the stack view.
     That stack's module also selects its Fortran compilers, libROM, and ScaLAPACK.
+    ``sycl_cuda`` is the view of a oneAPI stack's SYCL CUDA adapter, or None.
     """
     cc, cxx = {"gcc": ("gcc", "g++"), "clang": ("clang", "clang++"),
                "oneapi": ("icx", "icpx")}[family]
@@ -495,15 +503,21 @@ def modulefile(family, release, mpi, compiler_view, gcc_runtime_view, view, comm
     oneapi = []
     if family == "oneapi":
         # Intel's binaries (sycl-ls, and programs built with icx/icpx) have no RPATH to the
-        # compiler runtime; replicate what compiler/latest/env/vars.sh sets.
+        # compiler runtime; replicate what compiler/latest/env/vars.sh sets. The Unified
+        # Runtime adapters load UMF, which umf/latest/env/vars.sh adds.
         root = compiler_view / "compiler" / "latest"
         oneapi = [
             f"setenv CMPLR_ROOT {root}",
+            f"prepend-path LD_LIBRARY_PATH {compiler_view}/umf/latest/lib",
             f"prepend-path LD_LIBRARY_PATH {root}/opt/compiler/lib",
             f"prepend-path LD_LIBRARY_PATH {root}/lib",
             f"prepend-path LIBRARY_PATH {root}/lib",
             f"prepend-path OCL_ICD_FILENAMES {root}/lib/libintelocl.so",
         ]
+        if sycl_cuda:
+            # The Unified Runtime loader looks for an adapter in its own directory, then on
+            # LD_LIBRARY_PATH.
+            oneapi.append(f"prepend-path LD_LIBRARY_PATH {sycl_cuda}/lib")
     cuda_lines = []
     label = f"OpenSn {family} {release} / MPICH {mpi}"
     application_lines = []
@@ -716,6 +730,68 @@ def gpu_lines(kind, release, root, envs, store, jobs, checker, cuda=None):
         f"*) echo '==> Skipping {name} {release}: not available for '\"$(uname -m)\" ;;",
         "esac",
     ]
+
+
+def sycl_cuda_adapter_lines(release, gcc, cuda, root, envs, store, jobs, checker):
+    """Install the SYCL CUDA adapter of oneAPI ``release`` in its own environment, after the
+    oneAPI stack. Return the lines and the adapter's view.
+
+    The oneAPI stack's ``gcc`` builds it against the configured CUDA toolkit ``cuda``. The
+    script then checks that the adapter provides every dispatch table that the release's
+    Unified Runtime loader requests, which an adapter from another release fails. On a machine
+    with an NVIDIA GPU, it also checks that sycl-ls lists a CUDA device.
+    """
+    adapter = SYCL_CUDA_ADAPTERS[release]
+    env = envs / f"ur-adapter-cuda-oneapi-{release}"
+    compiler_view = root / "compilers" / "oneapi" / release / "view"
+    view = root / "compilers" / "oneapi" / release / "ur-adapter-cuda" / "view"
+    cuda_view = root / "gpu" / "cuda" / cuda / "view"
+    runtime = compiler_view / "compiler" / "latest"
+    loader = runtime / "lib/libur_loader.so.0"
+    library = view / "lib/libur_adapter_cuda.so.0"
+    packages = ["    cuda:", "      buildable: false", "      externals:",
+                f'      - spec: "cuda@{cuda}"', f"        prefix: {cuda_view}"]
+    # sycl-ls needs what the oneAPI module puts on LD_LIBRARY_PATH.
+    library_path = ":".join(str(x) for x in (
+        view / "lib", compiler_view / "umf/latest/lib", runtime / "lib",
+        runtime / "opt/compiler/lib", root / "compilers" / "gcc" / gcc / "view/lib64"))
+    label = f"the SYCL CUDA adapter {adapter} for oneAPI {release}"
+    lines = [f"[[ -x {quote(cuda_view / 'bin/nvcc')} ]] || {{ echo 'Missing CUDA view: "
+             f"{cuda_view}' >&2; exit 1; }}"]
+    add_file(lines, env / "spack.yaml",
+             manifest([f"ur-adapter-cuda@{adapter} %gcc@{gcc}"], view, store,
+                      packages=packages, roots_only=True))
+    lines += [
+        f"echo '==> Concretizing {label}'",
+        f'"$spack" -e {quote(env)} concretize -f',
+        compiler_check_line(env, ("gcc",), False, checker),
+        f"echo '==> Installing {label}'",
+        f'"$spack" -e {quote(env)} install -j {jobs}',
+        f'"$spack" -e {quote(env)} env view regenerate',
+        ("ur_tables() { nm -D --defined-only \"$1\" | awk '{ sub(/@.*/, \"\", $3) } "
+         "$3 ~ /^urGet[A-Za-z]*ProcAddrTable$/ { print $3 }' | LC_ALL=C sort -u; }"),
+        f"loader_tables=$(ur_tables {quote(loader)})",
+        f"adapter_tables=$(ur_tables {quote(library)})",
+        f"[[ -n $loader_tables ]] || {{ echo 'No dispatch tables in {loader}' >&2; exit 1; }}",
+        'missing=$(LC_ALL=C comm -23 <(echo "$loader_tables") <(echo "$adapter_tables"))',
+        f'[[ -z $missing ]] || {{ echo "{library} lacks dispatch tables that {loader} '
+        'requests:" $missing >&2; exit 1; }',
+        # The loader looks in its own directory first, where Intel's instructions copy an
+        # adapter, and an adapter there would hide this one.
+        f"! compgen -G {quote(str(runtime / 'lib/libur_adapter_cuda.so') + '*')} >/dev/null || "
+        f"{{ echo 'Remove the CUDA adapter in {runtime / 'lib'}, which hides {library}' >&2; "
+        "exit 1; }",
+        "if nvidia-smi -L >/dev/null 2>&1; then",
+        f"  devices=$(LD_LIBRARY_PATH={quote(library_path)} ONEAPI_DEVICE_SELECTOR='cuda:*' "
+        f"UR_ADAPTERS_FORCE_LOAD={quote(library)} {quote(runtime / 'bin/sycl-ls')}) || "
+        "{ echo 'sycl-ls failed' >&2; exit 1; }",
+        "  grep -q '^\\[cuda:gpu\\]' <<<\"$devices\" || "
+        "{ echo 'sycl-ls lists no CUDA device:' \"$devices\" >&2; exit 1; }",
+        "else",
+        f"  echo '==> No NVIDIA GPU: skipping the sycl-ls check of {label}'",
+        "fi",
+    ]
+    return lines, view
 
 
 def blas_check_lines(env, view, label):
@@ -1139,13 +1215,20 @@ def generate(config):
                      f"{quote(stack_venv / 'bin/python')} -c {quote(mpi_test)}")
         lines.append(f"[[ -f {quote(view / 'lib/pkgconfig/libprecice.pc')} || "
                      f"-f {quote(view / 'lib64/pkgconfig/libprecice.pc')} ]]")
+        sycl_cuda = None
+        if family == "oneapi" and "cuda" in config["gpu"]:
+            adapter_lines, sycl_cuda = sycl_cuda_adapter_lines(
+                release, item["gcc_toolchain"], config["gpu"]["cuda"], root, envs, store,
+                config["jobs"], checker)
+            lines += adapter_lines
         module_name = f"opensn/{module}/{release}"
         librom = prefix / f"librom-{item['dependencies']['librom']}" if apps else None
         add_file(lines, root / "modulefiles" / "opensn" / module / release,
                  modulefile(family, release, mpi, compiler_view,
                             compiler_view if family == "gcc" else bootstrap_view, view, python_view,
                             common_venv, stack_venv, config["python"],
-                            (cuda, item["cuda_arch"], cuda_view) if cuda else None, librom))
+                            (cuda, item["cuda_arch"], cuda_view) if cuda else None, librom,
+                            sycl_cuda))
         if apps:
             foam = item["dependencies"]["openfoam-org"]
             project = prefix / f"openfoam-org-{foam}"
