@@ -31,7 +31,8 @@ All of these come from the installer, last run on 2026-12-13 to add mpicpp-lite
 
 ## Pending
 
-Nothing.
+`config.json` lists mpicpp-lite 3.1.4, which the next run installs in every
+stack. 3.1.3 is installed.
 
 ## Validation
 

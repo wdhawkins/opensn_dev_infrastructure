@@ -33,7 +33,8 @@ nothing else.
 
 ## Pending
 
-Nothing.
+`config.json` lists mpicpp-lite 3.1.4, which the next run installs in every
+stack. 3.1.3 is installed.
 
 ## Validation
 

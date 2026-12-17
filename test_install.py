@@ -169,7 +169,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn(compiler, script)
         self.assertNotIn("opensn-develop", script)
         self.assertNotIn("opensn@", script)
-        self.assertIn("mpicpp-lite@3.1.3 %gcc@16.2.0 ^mpich@4.3.2", script)
+        self.assertIn("mpicpp-lite@3.1.4 %gcc@16.2.0 ^mpich@4.3.2", script)
         self.assertIn("precice@3.5.0 %gcc@16.2.0 ^mpich@4.3.2", script)
         self.assertNotIn("librom@", script)
         self.assertNotIn("openfoam-org@", script)
@@ -722,7 +722,8 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('version("2.7.1", sha256=', recipe)
         self.assertIn('version("3.1.0", sha256=', recipe)
         self.assertIn('version("3.1.3", sha256=', recipe)
-        self.assertEqual(install.DEPENDENCIES["mpicpp-lite"], "3.1.3")
+        self.assertIn('version("3.1.4", sha256=', recipe)
+        self.assertEqual(install.DEPENDENCIES["mpicpp-lite"], "3.1.4")
 
     def test_scnlib_overlay_disables_all_benchmarks(self):
         recipe = (install.PROJECT / "spack/packages/scnlib/package.py").read_text()

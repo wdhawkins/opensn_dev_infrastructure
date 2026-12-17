@@ -31,6 +31,11 @@ The installer last ran on 2026-12-13, from `config.json`, to add mpicpp-lite
 3.1.3, SLEPc, gdb, tmux, and gh. A preview of the run first showed that it
 changes nothing else.
 
+## Pending
+
+`config.json` lists mpicpp-lite 3.1.4, which the next run installs in every
+stack. 3.1.3 is installed.
+
 ## Runner
 
 One runner, in `~/actions-runner`. cron runs `check_runner_process.sh` every
