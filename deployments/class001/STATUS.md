@@ -17,7 +17,7 @@ RHEL 8.10, glibc 2.28, system GCC 8.5, Lmod 8.7, no GPU.
 - GCC 16.2.0 stack, which is the applications stack (OpenFOAM 14, libROM,
   ScaLAPACK, and preCICE).
 - Clang 23.1.6 stack, with the GCC 16.2.0 toolchain.
-- SLEPc 3.26.1 and mpicpp-lite 3.1.3 in both stacks.
+- SLEPc 3.26.1 and mpicpp-lite 3.1.4 in both stacks.
 - OpenMC 0.16.0 with ENDF/B-VIII.0 data. The system GCC is too old for
   OpenMC, so it is built with the GCC 16.2.0 stack's compiler. `openmc.lib`
   works only with a stack module loaded, because the module preloads that
@@ -26,13 +26,13 @@ RHEL 8.10, glibc 2.28, system GCC 8.5, Lmod 8.7, no GPU.
   and gh 2.96.0. The system gdb cannot read DWARF 5, and the system has no
   tmux.
 
-All of these come from the installer, last run on 2026-12-13 to add mpicpp-lite
-3.1.3 and gh.
+All of these come from the installer, last run on 2026-12-19 to install
+mpicpp-lite 3.1.4. A preview of the run first showed that it changes nothing
+else.
 
 ## Pending
 
-`config.json` lists mpicpp-lite 3.1.4, which the next run installs in every
-stack. 3.1.3 is installed.
+None.
 
 ## Validation
 
@@ -49,3 +49,9 @@ stack. 3.1.3 is installed.
   which requires mpicpp-lite 3.1.3, builds with both stacks. CMake finds
   mpicpp-lite 3.1.3. Unit tests at 2 ranks: 652 passed, 8 skipped. The
   pure-absorber regression input at 3 ranks matched its gold inflow.
+- 2026-12-19, after the installer run: a fresh OpenSn checkout of main
+  7fda8c9a0 with PR #1342 on top, which requires mpicpp-lite 3.1.4, builds
+  without warnings with both stacks. CMake finds mpicpp-lite 3.1.4. Unit tests
+  at 2 ranks: 709 passed. The pure-absorber regression input at 3 ranks matched
+  its gold inflow, and `pyopensn` imports. The SLEPc eigenvalue check passes
+  with both stacks (error at most 4e-15).
